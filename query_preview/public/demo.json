@@ -1,0 +1,15 @@
+{
+  "verification_code": "SCANNER-FIXED-DEMO-V2",
+  "data_kind": "synthetic",
+  "delivery_mode": "static_snapshot_not_live_api",
+  "production_db_connected": false,
+  "date": "2026-12-02",
+  "units": {"close": "KRW", "change_rate": "%", "volume": "shares"},
+  "null_policy": "null means missing, zero is a supplied fictional value",
+  "total": 3,
+  "rows": [
+    {"ticker": "900001", "name": "가상테스트 A", "close": 10000, "change_rate": 2.5, "volume": 1200},
+    {"ticker": "900002", "name": "가상테스트 B", "close": 20000, "change_rate": -1.0, "volume": 0},
+    {"ticker": "900003", "name": "가상테스트 C", "close": null, "change_rate": null, "volume": null}
+  ]
+}

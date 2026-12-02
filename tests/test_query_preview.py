@@ -1,5 +1,7 @@
 import csv
 import io
+import json
+from pathlib import Path
 import unittest
 from fastapi.testclient import TestClient
 from query_preview.app import create_app, GlobalReadLimit
@@ -50,6 +52,23 @@ class QueryPreviewTests(unittest.TestCase):
         self.assertFalse(gate.allow())
         clock[0] = 60
         self.assertTrue(gate.allow())
+
+    def test_fixed_https_snapshot_is_only_synthetic(self):
+        root = Path(__file__).resolve().parents[1]
+        public = root / 'query_preview' / 'public'
+        self.assertEqual({p.name for p in public.iterdir()}, {'index.html', 'demo.json', '.nojekyll'})
+        data = json.loads((public / 'demo.json').read_text(encoding='utf-8'))
+        self.assertFalse(data['production_db_connected'])
+        self.assertEqual(data['delivery_mode'], 'static_snapshot_not_live_api')
+        self.assertEqual(data['rows'][1]['volume'], 0)
+        self.assertIsNone(data['rows'][2]['volume'])
+        html = (public / 'index.html').read_text(encoding='utf-8')
+        self.assertIn(data['verification_code'], html)
+        for row in data['rows']:
+            self.assertIn(row['name'], html)
+            self.assertIn(row['ticker'], html)
+        workflow = (root / '.github/workflows/publish-query-preview.yml').read_text(encoding='utf-8')
+        self.assertIn('path: query_preview/public', workflow)
 
     def test_http_rate_limit_and_query_size(self):
         self.assertEqual(self.client.get('/demo?x='+'a'*1100).status_code, 414)
