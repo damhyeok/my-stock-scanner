@@ -1,0 +1,22 @@
+[Unit]
+Description=Private synthetic SQLite snapshot gateway (loopback only)
+After=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/my-stock-scanner
+EnvironmentFile=/home/ubuntu/stock-query-private/private.env
+ExecStart=/home/ubuntu/stock-query-preview-venv/bin/python -m uvicorn private_query.app:app --host 127.0.0.1 --port 8767 --workers 1 --no-access-log --no-proxy-headers --limit-concurrency 8
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+InaccessiblePaths=-/home/ubuntu/my-stock-scanner/.env -/home/ubuntu/my-stock-scanner/stock_data.db -/home/ubuntu/my-stock-scanner/web_data.db -/home/ubuntu/my-stock-scanner/.kis_token_cache.json -/home/ubuntu/stock-query-private/access-token
+MemoryMax=120M
+CPUQuota=15%
+TasksMax=24
+
+[Install]
+WantedBy=multi-user.target
