@@ -73,3 +73,27 @@ resources and a temporary tunnel; cloud account billing/quota was not audited.
   https://instrumental-greater-lightning-somerset.trycloudflare.com
 - Existing trigger service and foreign-broker/analysis timers remained active.
 - No actual stock data was exposed. No Streamlit code or dependencies changed.
+
+## Fixed HTTPS control test — 2026-12-02 KST
+
+The existing Oracle host had no fixed HTTPS reverse proxy, domain, or TLS
+certificate. A free GitHub Pages control was deployed instead:
+https://damhyeok.github.io/my-stock-scanner/
+
+Only `query_preview/public` is published by `publish-query-preview.yml`;
+the repository, existing documentation and databases are not in the artifact.
+This is a static, fictional snapshot, **not** a proxy to the Oracle API or DB.
+Its distinct marker is `SCANNER-FIXED-DEMO-V2`.
+
+- Local and Oracle preview tests: 7 passed each.
+- GitHub Pages deployment: succeeded (Actions run 46894387342).
+- External HTTP: 200 and the new marker verified.
+- The web-fetch tool still reported inaccessible for the fixed HTML and JSON
+  URLs. Changing the hostname therefore did not establish ChatGPT access.
+- No domain purchase, paid server, live-data publication, or UI change made.
+- The previous temporary API+tunnel services are stopped after the test;
+  the fixed static page remains available for a final user-side control test.
+
+Do not proceed to a production gateway on the assumption that links alone
+provide reliable authenticated ChatGPT access. Confirm a supported account
+integration or choose file-based transfer before exposing any real data.
