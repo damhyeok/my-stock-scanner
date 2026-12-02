@@ -1,0 +1,20 @@
+[Unit]
+Description=Temporary HTTPS tunnel for synthetic query preview only
+After=network-online.target query-preview.service
+Requires=query-preview.service
+
+[Service]
+User=ubuntu
+ExecStart=/home/ubuntu/.local/bin/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8766 --metrics 127.0.0.1:20266
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+MemoryMax=120M
+CPUQuota=15%
+TasksMax=24
+
+[Install]
+WantedBy=multi-user.target
