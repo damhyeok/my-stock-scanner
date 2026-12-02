@@ -2,17 +2,17 @@
   "status": "success",
   "universe_type": "market_cap_10000eok_plus",
   "lookback_days": 180,
-  "started_at_kst": "2026-12-01T15:40:46+09:00",
+  "started_at_kst": "2026-12-02T15:41:17+09:00",
   "collection": {
     "universe_count": 293,
-    "ohlcv_rows": 1830,
+    "ohlcv_rows": 1825,
     "full_refresh_count": 1,
     "incremental_count": 292,
     "failure_count": 0
   },
-  "signal_count": 58,
+  "signal_count": 24,
   "rule_signal_count": 0,
-  "signal_date": "20261201",
-  "market_regime": "uptrend",
-  "finished_at_kst": "2026-12-01T15:45:19+09:00"
+  "signal_date": "20261202",
+  "market_regime": "sideways",
+  "finished_at_kst": "2026-12-02T15:46:17+09:00"
 }
