@@ -13,6 +13,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from analysis_schedule import FULL_ANALYSIS_SESSION_BY_CRON
 from program_net_buy_scanner import ProgramNetBuyScanner
+from krx_close_snapshot import close_snapshot, rank_at_close
 from rise_rankings import RISE_LARGE_CAP_CATEGORY, RISE_MARKET_CAP_MIN
 from sector_overrides import override_sector
 
@@ -138,6 +139,23 @@ class StockCrawler:
         conn.commit()
         conn.close()
 
+    def _get_regular_close_snapshot(self, ticker, headers):
+        response = requests.get(
+            f"{self.kis_base_url}/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
+            headers=dict(headers, tr_id="FHKST03010230"),
+            params={
+                "FID_COND_MRKT_DIV_CODE": "J",
+                "FID_INPUT_ISCD": ticker,
+                "FID_INPUT_DATE_1": self.target_date,
+                "FID_INPUT_HOUR_1": "153959",
+                "FID_PW_DATA_INCU_YN": "N",
+                "FID_FAKE_TICK_INCU_YN": "N",
+            },
+            timeout=8,
+        )
+        response.raise_for_status()
+        return close_snapshot(response.json(), self.target_date)
+
     def get_market_data(self):
         """KIS 거래대금 순위를 연속 조회해 주식 상위 60종목을 가져옵니다."""
         print(f"[{self.target_date}] 시장 데이터(OHLCV, 시가총액) 수집 중 (한국투자증권 API)...")
@@ -156,6 +174,18 @@ class StockCrawler:
             }
             
             all_data = []
+            regular_close = self._get_session_name() == "정규장(16:00)"
+            close_cache = {}
+
+            def get_close(ticker):
+                if ticker not in close_cache:
+                    # Keep new requests below three per second, including errors.
+                    time.sleep(0.36)
+                    try:
+                        close_cache[ticker] = self._get_regular_close_snapshot(ticker, headers)
+                    except (requests.RequestException, ValueError):
+                        close_cache[ticker] = None
+                return close_cache[ticker]
 
             def fetch_rank_range(min_price, max_price):
                 params = {
@@ -223,6 +253,26 @@ class StockCrawler:
                     trading_value = pd.to_numeric(item.get('acml_tr_pbmn'), errors='coerce')
                     if ticker and pd.notna(trading_value):
                         values_by_ticker[ticker] = max(values_by_ticker.get(ticker, 0), trading_value)
+                if regular_close:
+                    known = []
+                    for item in self._exclude_exchange_traded_products(pd.DataFrame({
+                        "ticker": [item.get("mksc_shrn_iscd", "") for item in all_data],
+                        "name": [item.get("hts_kor_isnm", "") for item in all_data],
+                    }), log=False).drop_duplicates("ticker").itertuples():
+                        known.append((values_by_ticker.get(item.ticker, 0), item.ticker))
+                    cutoff = 0
+                    candidates = []
+                    for upper, ticker in sorted(known, reverse=True):
+                        if cutoff and upper < cutoff:
+                            break
+                        if not upper or not ticker:
+                            continue
+                        snapshot = get_close(ticker)
+                        if snapshot is not None:
+                            candidates.append(snapshot["trading_value"])
+                            if len(candidates) >= 60:
+                                cutoff = sorted(candidates, reverse=True)[59]
+                    return cutoff
                 ranked_values = sorted(values_by_ticker.values(), reverse=True)
                 return ranked_values[59] if len(ranked_values) >= 60 else 0
 
@@ -291,7 +341,13 @@ class StockCrawler:
             df_merged['ticker'] = df_merged['ticker'].astype(str).str.zfill(6)
             df_merged = df_merged.drop_duplicates(subset=['ticker'], keep='first')
             df_merged = self._exclude_exchange_traded_products(df_merged)
-            df_merged = df_merged.sort_values('trading_value', ascending=False).head(60).copy()
+            if regular_close:
+                corrected = rank_at_close(df_merged.to_dict("records"), get_close)
+                df_merged = pd.DataFrame(corrected, columns=df_merged.columns)
+            else:
+                df_merged = df_merged.sort_values('trading_value', ascending=False).head(60).copy()
+
+            df_merged = df_merged.drop(columns=["prdy_vrss", "prdy_vrss_sign"], errors="ignore")
 
             if len(df_merged) != 60:
                 raise Exception(
@@ -1107,6 +1163,8 @@ class StockCrawler:
         
         session = self._get_session_name()
         data_source = "NXT" if session == "시간외(20:30)" else "KIS"
+        if session == "정규장(16:00)" and category == "VOLUME_TOP_60":
+            data_source = "KIS_KRX_CLOSE_PRE1540"
         
         print(f"[{session}] 데이터를 DB에 저장 중...")
         print(
@@ -1237,7 +1295,12 @@ class StockCrawler:
         
         # --- 카테고리별 추출 ---
         # 1) 거래대금 상위 60위
-        df_vol_top = df_all.sort_values(by='trading_value', ascending=False).head(60).copy()
+        if session == "정규장(16:00)":
+            # Investor-only rows were not in the verified close ranking.
+            df_vol_top = df_all[df_all["ticker"].isin(df_market["ticker"])].copy()
+            df_vol_top = df_vol_top.sort_values(["trading_value", "ticker"], ascending=[False, True])
+        else:
+            df_vol_top = df_all.sort_values(by='trading_value', ascending=False).head(60).copy()
         
         # 2) 외국인 순매수 상위 30위
         if is_nxt_afterhours:
