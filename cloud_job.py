@@ -449,6 +449,12 @@ def main():
             elif args.task == "closing-strength":
                 run_market_strength("closing")
                 run_bottom_model()
+                try:
+                    from index_daily_history import collect
+
+                    print("[Index Daily]", collect(PROJECT_DIR / "stock_data.db"))
+                except Exception as error:
+                    print(f"[Index Daily Warning] 기존 결과 발행 계속: {error}")
             elif args.task == "sector-flow":
                 run_sector_flow()
             elif args.task == "bottom-model":
