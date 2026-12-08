@@ -9,22 +9,37 @@ def _positive_int(value):
     return result if result > 0 else None
 
 
-def close_snapshot(payload, trade_date):
+def inspect_close_snapshot(payload, trade_date):
     if payload.get("rt_cd") != "0":
-        return None
+        return None, "provider_rejected"
+    output = payload.get("output2")
+    if not isinstance(output, list) or any(not isinstance(row, dict) for row in output):
+        return None, "invalid_minute_output"
+    if not output:
+        return None, "empty_minute_output"
     # A closing auction can run past 15:30. Stop before KRX time-out
     # closing-price trading opens at 15:40; never use a pre-auction quote.
     rows = [
-        row for row in payload.get("output2") or []
+        row for row in output
         if row.get("stck_bsop_date") == trade_date
         and "153000" <= str(row.get("stck_cntg_hour", "")) < "154000"
     ]
     if not rows:
-        return None
+        reason = ("no_regular_close_bar" if any(row.get("stck_bsop_date") == trade_date
+                                               for row in output) else "wrong_trade_date")
+        return None, reason
     row = max(rows, key=lambda item: item["stck_cntg_hour"])
     close = _positive_int(row.get("stck_prpr"))
     value = _positive_int(row.get("acml_tr_pbmn"))
-    return {"close": close, "trading_value": value} if close and value else None
+    if not close:
+        return None, "invalid_close_price"
+    if not value:
+        return None, "invalid_close_turnover"
+    return {"close": close, "trading_value": value}, None
+
+
+def close_snapshot(payload, trade_date):
+    return inspect_close_snapshot(payload, trade_date)[0]
 
 
 def _reference_price(row):
@@ -42,7 +57,7 @@ def _reference_price(row):
     return None
 
 
-def rank_at_close(rows, get_close, limit=60):
+def rank_at_close(rows, get_close, limit=60, report_issue=None):
     """Use post-close rank turnover only as a candidate upper bound, never as output."""
     rows = sorted(rows, key=lambda row: (-row["trading_value"], row["ticker"]))
     verified = []
@@ -61,6 +76,8 @@ def rank_at_close(rows, get_close, limit=60):
         shares = round(row["market_cap"] / row["close"]) if row["close"] > 0 else 0
         reference = _reference_price(row)
         if not shares or not reference or reference <= 0:
+            if report_issue is not None:
+                report_issue(row["ticker"], "invalid_listed_shares" if not shares else "invalid_reference_price")
             unresolved.append(row)
             continue
         verified.append(dict(row, **snapshot,

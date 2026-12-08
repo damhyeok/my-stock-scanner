@@ -13,12 +13,19 @@ from pathlib import Path
 from dotenv import load_dotenv
 from analysis_schedule import FULL_ANALYSIS_SESSION_BY_CRON
 from program_net_buy_scanner import ProgramNetBuyScanner
-from krx_close_snapshot import close_snapshot, rank_at_close
+from krx_close_snapshot import inspect_close_snapshot, rank_at_close
 from rise_rankings import RISE_LARGE_CAP_CATEGORY, RISE_MARKET_CAP_MIN
 from sector_overrides import override_sector
 
 # .env 파일에서 환경변수 로드
 load_dotenv()
+
+
+class KisCloseRequestError(RuntimeError):
+    def __init__(self, reason, retryable=True):
+        super().__init__(reason)
+        self.retryable = retryable
+
 
 class StockCrawler:
     def __init__(self, db_path="stock_data.db"):
@@ -46,10 +53,11 @@ class StockCrawler:
         b_days = pd.bdate_range(end=target_day, periods=1)
         return b_days[0].strftime("%Y%m%d")
 
-    def _get_kis_access_token(self):
+    def _get_kis_access_token(self, rejected_token=None):
         """한국투자증권 API 접근을 위한 Oauth 토큰 발급"""
-        if self.access_token:
+        if self.access_token and self.access_token != rejected_token:
             return self.access_token
+        self.access_token = None
             
         if not self.kis_app_key or not self.kis_app_secret:
             raise ValueError("KIS API 키가 .env 파일에 설정되지 않았습니다.")
@@ -65,6 +73,7 @@ class StockCrawler:
                 cached.get("app_key_hash") == app_key_hash
                 and float(cached.get("expires_at", 0)) > time.time() + 300
                 and cached.get("access_token")
+                and cached["access_token"] != rejected_token
             ):
                 self.access_token = cached["access_token"]
                 return self.access_token
@@ -78,9 +87,12 @@ class StockCrawler:
             "appkey": self.kis_app_key,
             "appsecret": self.kis_app_secret
         }
-        res = requests.post(url, headers=headers, json=body)
+        res = requests.post(url, headers=headers, json=body, timeout=10)
         if res.status_code == 200:
             self.access_token = res.json().get('access_token')
+            if not self.access_token or self.access_token == rejected_token:
+                self.access_token = None
+                raise RuntimeError("KIS did not issue a usable token")
             expires_in = int(res.json().get('expires_in', 23 * 60 * 60))
             cache_path.write_text(
                 json.dumps({
@@ -139,8 +151,43 @@ class StockCrawler:
         conn.commit()
         conn.close()
 
+    def _close_kis_json(self, url, headers, params, timeout):
+        token = self._get_kis_access_token()
+        for auth_attempt in range(2):
+            try:
+                response = requests.get(url, headers=dict(headers, authorization=f"Bearer {token}"),
+                                        params=params, timeout=timeout)
+            except requests.RequestException as error:
+                raise KisCloseRequestError(type(error).__name__) from error
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            code = str(payload.get("msg_cd", "")) if isinstance(payload, dict) else ""
+            code = code if re.fullmatch(r"[A-Z0-9]{1,24}", code) else "-"
+            status = response.status_code
+            if code == "EGW00123" or status == 401:
+                if auth_attempt:
+                    raise KisCloseRequestError(f"token_rejected http={status} code={code}", retryable=False)
+                print(f"[KRX Close Auth] refresh rejected token http={status} code={code}")
+                try:
+                    token = self._get_kis_access_token(rejected_token=token)
+                except (RuntimeError, requests.RequestException, ValueError, OSError) as error:
+                    raise KisCloseRequestError(f"token_refresh_failed type={type(error).__name__}",
+                                               retryable=False) from None
+                except Exception:
+                    raise KisCloseRequestError("token_refresh_failed", retryable=False) from None
+                time.sleep(0.36)
+                continue
+            if status != 200 or not isinstance(payload, dict) or payload.get("rt_cd") != "0":
+                kind = "invalid_json" if not isinstance(payload, dict) else "api_rejected"
+                raise KisCloseRequestError(f"{kind} http={status} code={code}",
+                                           retryable=status in {200, 408, 429} or status >= 500
+                                           or code == "EGW00201")
+            return payload, response.headers
+
     def _get_regular_close_snapshot(self, ticker, headers):
-        response = requests.get(
+        payload, _ = self._close_kis_json(
             f"{self.kis_base_url}/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
             headers=dict(headers, tr_id="FHKST03010230"),
             params={
@@ -153,8 +200,23 @@ class StockCrawler:
             },
             timeout=8,
         )
-        response.raise_for_status()
-        return close_snapshot(response.json(), self.target_date)
+        snapshot, reason = inspect_close_snapshot(payload, self.target_date)
+        if reason:
+            raise KisCloseRequestError(reason)
+        return snapshot
+
+    def _retry_close_request(self, subject, operation):
+        for attempt, delay in enumerate((0.36, 1.0, 2.5), start=1):
+            time.sleep(delay)
+            try:
+                result = operation()
+                if attempt > 1:
+                    print(f"[KRX Close] {subject} recovered attempt={attempt}")
+                return result
+            except KisCloseRequestError as error:
+                print(f"[KRX Close] {subject} attempt={attempt}/3 reason={error}")
+                if attempt == 3 or not error.retryable:
+                    raise
 
     def get_market_data(self):
         """KIS 거래대금 순위를 연속 조회해 주식 상위 60종목을 가져옵니다."""
@@ -179,11 +241,12 @@ class StockCrawler:
 
             def get_close(ticker):
                 if ticker not in close_cache:
-                    # Keep new requests below three per second, including errors.
-                    time.sleep(0.36)
                     try:
-                        close_cache[ticker] = self._get_regular_close_snapshot(ticker, headers)
-                    except (requests.RequestException, ValueError):
+                        close_cache[ticker] = self._retry_close_request(
+                            f"date={self.target_date} ticker={ticker}",
+                            lambda: self._get_regular_close_snapshot(ticker, headers),
+                        )
+                    except KisCloseRequestError:
                         close_cache[ticker] = None
                 return close_cache[ticker]
 
@@ -211,19 +274,20 @@ class StockCrawler:
                     if tr_cont:
                         request_headers["tr_cont"] = "N"
 
-                    res = requests.get(
-                        url,
-                        headers=request_headers,
-                        params=params,
-                        timeout=10
-                    )
-
-                    if res.status_code != 200 or res.json().get('rt_cd') != '0':
-                        raise Exception(
-                            f"KIS API 가격구간 {min_price:,}~{max_price:,}원 호출 실패: {res.text}"
+                    if regular_close:
+                        payload, response_headers = self._retry_close_request(
+                            f"date={self.target_date} rank={min_price}-{max_price} page={page_number}",
+                            lambda: self._close_kis_json(url, request_headers, params, timeout=10),
                         )
+                    else:
+                        res = requests.get(url, headers=request_headers, params=params, timeout=10)
+                        if res.status_code != 200 or res.json().get('rt_cd') != '0':
+                            raise Exception(
+                                f"KIS API 가격구간 {min_price:,}~{max_price:,}원 호출 실패: {res.text}"
+                            )
+                        payload, response_headers = res.json(), res.headers
 
-                    output = res.json().get('output', [])
+                    output = payload.get('output', [])
                     if not output:
                         break
 
@@ -234,7 +298,7 @@ class StockCrawler:
                     seen_pages.add(page_signature)
                     range_data.extend(output)
 
-                    tr_cont = res.headers.get('tr_cont', '').strip().upper()
+                    tr_cont = response_headers.get('tr_cont', '').strip().upper()
                     print(
                         f"[Market Rank] price={min_price:,}~{max_price:,}, "
                         f"page={page_number}, rows={len(output)}, "
@@ -342,7 +406,12 @@ class StockCrawler:
             df_merged = df_merged.drop_duplicates(subset=['ticker'], keep='first')
             df_merged = self._exclude_exchange_traded_products(df_merged)
             if regular_close:
-                corrected = rank_at_close(df_merged.to_dict("records"), get_close)
+                corrected = rank_at_close(
+                    df_merged.to_dict("records"), get_close,
+                    report_issue=lambda ticker, reason: print(
+                        f"[KRX Close] date={self.target_date} ticker={ticker} reason={reason}"
+                    ),
+                )
                 df_merged = pd.DataFrame(corrected, columns=df_merged.columns)
             else:
                 df_merged = df_merged.sort_values('trading_value', ascending=False).head(60).copy()

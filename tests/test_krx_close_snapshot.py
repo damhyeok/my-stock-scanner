@@ -1,6 +1,10 @@
 import unittest
+from unittest.mock import Mock, patch
 
-from krx_close_snapshot import close_snapshot, rank_at_close
+import requests
+
+from crawler import KisCloseRequestError, StockCrawler
+from krx_close_snapshot import close_snapshot, inspect_close_snapshot, rank_at_close
 
 
 class CloseSnapshotTest(unittest.TestCase):
@@ -54,3 +58,71 @@ class CloseSnapshotTest(unittest.TestCase):
             rank_at_close(rows, {"B": self.verified(110)}.get, limit=1)
         with self.assertRaisesRegex(RuntimeError, "exceeds KIS rank bound"):
             rank_at_close(rows, {"A": self.verified(121)}.get, limit=1)
+
+    def test_reports_invalid_rank_reference_separately(self):
+        issues = Mock()
+        candidate = dict(self.candidate("A", 120), prdy_vrss_sign="")
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            rank_at_close([candidate], lambda _: self.verified(110), limit=1, report_issue=issues)
+        issues.assert_called_once_with("A", "invalid_reference_price")
+
+    def test_identifies_missing_close_bar_and_invalid_turnover(self):
+        row = dict(stck_bsop_date="20261208", stck_cntg_hour="153000",
+                   stck_prpr="199000", acml_tr_pbmn="")
+        for bar, reason in [
+            (dict(row, stck_cntg_hour="151900"), "no_regular_close_bar"),
+            (dict(row, stck_bsop_date="20261207"), "wrong_trade_date"),
+            (row, "invalid_close_turnover"),
+        ]:
+            self.assertEqual(inspect_close_snapshot(dict(rt_cd="0", output2=[bar]), "20261208"),
+                             (None, reason))
+
+
+class CloseRetryTest(unittest.TestCase):
+    @staticmethod
+    def response(payload, status=200):
+        return Mock(status_code=status, headers={}, **{"json.return_value": payload})
+
+    def setUp(self):
+        self.crawler = StockCrawler.__new__(StockCrawler)
+        self.crawler.target_date = "20261208"
+        self.crawler.kis_base_url = "https://example.invalid"
+        self.crawler._get_kis_access_token = Mock(return_value="token")
+
+    @patch("crawler.time.sleep")
+    @patch("crawler.requests.get")
+    def test_retries_only_failed_close_and_recovers(self, get, sleep):
+        get.side_effect = [
+            requests.Timeout(),
+            self.response(dict(rt_cd="0", output2=[])),
+            self.response(dict(rt_cd="0", output2=[dict(
+                stck_bsop_date="20261208", stck_cntg_hour="153000",
+                stck_prpr="199000", acml_tr_pbmn="1000000000",
+            )])),
+        ]
+        with patch("builtins.print") as log:
+            result = self.crawler._retry_close_request("ticker=053800",
+                lambda: self.crawler._get_regular_close_snapshot("053800", {}))
+        self.assertEqual(result["close"], 199000)
+        self.assertEqual(get.call_count, 3)
+        self.assertIn("reason=Timeout", str(log.call_args_list))
+        self.assertIn("reason=empty_minute_output", str(log.call_args_list))
+        self.assertIn("recovered attempt=3", str(log.call_args_list))
+
+    @patch("crawler.time.sleep")
+    @patch("crawler.requests.get")
+    def test_provider_expired_token_replaced_and_request_replayed(self, get, sleep):
+        self.crawler._get_kis_access_token.side_effect = ["expired", "fresh"]
+        get.side_effect = [self.response(dict(rt_cd="1", msg_cd="EGW00123"), 403),
+                           self.response(dict(rt_cd="0"))]
+        payload, _ = self.crawler._close_kis_json("quote", {}, {}, 8)
+        self.assertEqual(payload["rt_cd"], "0")
+        self.crawler._get_kis_access_token.assert_called_with(rejected_token="expired")
+        self.assertEqual(get.call_args.kwargs["headers"]["authorization"], "Bearer fresh")
+
+    @patch("crawler.time.sleep")
+    def test_persistent_missing_data_is_bounded(self, sleep):
+        fetch = Mock(side_effect=KisCloseRequestError("no_regular_close_bar"))
+        with self.assertRaisesRegex(KisCloseRequestError, "no_regular_close_bar"):
+            self.crawler._retry_close_request("ticker=053800", fetch)
+        self.assertEqual(fetch.call_count, 3)
