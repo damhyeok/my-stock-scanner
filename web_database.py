@@ -62,6 +62,9 @@ RETENTION = {
 
 DROP_TABLES = {
     "market_index_daily",
+    "stock_daily_history_progress",
+    "stock_daily_history",
+    "stock_daily_membership",
     "model_backtest_labels",
     "model_bottom_weight_runs",
     # The dashboard reads compact judgments/derived evidence, not raw minute observations.

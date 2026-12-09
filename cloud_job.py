@@ -492,6 +492,12 @@ def main():
             elif args.task == "market-betting":
                 run_market_betting()
             elif args.task == "storage-maintenance":
+                try:
+                    from stock_daily_history import collect
+
+                    print("[Stock Daily 500B]", collect(PROJECT_DIR / "stock_data.db"))
+                except Exception as error:
+                    print(f"[Stock Daily 500B Warning] 기존 저장소 점검 계속: {error}")
                 allow_vacuum = datetime.now(KST).weekday() == 4
                 with file_lock(".cloud_git.lock"):
                     report = run_storage_maintenance(
