@@ -64,6 +64,7 @@ DROP_TABLES = {
     "market_cash_flow",
     "market_index_daily",
     "market_index_structure",
+    "late_session_features",
     "stock_daily_history_progress",
     "stock_daily_history",
     "stock_daily_membership",

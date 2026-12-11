@@ -197,6 +197,14 @@ def main():
             IntradayRelativeStrengthScanner(crawler).run()
         except Exception as e:
             print(f"[Intraday RS Warning] 상대강도 분석 오류가 발생했지만 주 분석은 계속합니다: {e}")
+        if crawler._get_session_name() == "정규장(16:00)":
+            try:
+                from late_session_features import run as run_late_features
+
+                summary = run_late_features(crawler.db_path, crawler.target_date, save=True)
+                print("[Late Session]", {key: val for key, val in summary.items() if key != "rows"})
+            except Exception as error:
+                print(f"[Late Session Warning] 기존 분석 계속: {type(error).__name__}")
 
     print("\n[Step 1-0] 종가베팅 스캐너를 실행합니다.")
     try:
