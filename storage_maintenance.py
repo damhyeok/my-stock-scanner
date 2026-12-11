@@ -41,6 +41,7 @@ STOCK_DATA_RETENTION = {
     "intraday_relative_strength_snapshots": ("trade_date", 260),
     "intraday_relative_strength_runs": ("trade_date", 260),
     "market_strength_snapshots": ("trade_date", 260),
+    "market_cash_flow": ("trade_date", 260),
     "market_program_snapshots": ("trade_date", 260),
     "stock_program_net_snapshots": ("trade_date", 260),
     "stock_program_net_runs": ("trade_date", 260),

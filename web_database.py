@@ -61,6 +61,7 @@ RETENTION = {
 }
 
 DROP_TABLES = {
+    "market_cash_flow",
     "market_index_daily",
     "stock_daily_history_progress",
     "stock_daily_history",

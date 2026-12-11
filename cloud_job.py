@@ -270,6 +270,12 @@ def run_full_analysis(manual=False):
             # Morning strength has its own timer: a running 09:30 full-analysis
             # can otherwise swallow the 09:50 activation of the same unit.
             env["SKIP_MARKET_STRENGTH"] = "1"
+    if not manual:
+        try:
+            from market_cash_flow import collect
+            print("[Market Cash Flow]", collect(PROJECT_DIR / "stock_data.db", cron=scheduled_cron))
+        except Exception as error:
+            print(f"[Market Cash Flow Warning] main analysis continues: {type(error).__name__}")
     run_command([sys.executable, "main.py"], env=env)
     return scheduled_cron if not manual else None
 
@@ -492,6 +498,12 @@ def main():
             elif args.task == "market-betting":
                 run_market_betting()
             elif args.task == "storage-maintenance":
+                try:
+                    from market_cash_flow import collect as collect_market_cash
+                    today = datetime.now(KST).strftime("%Y%m%d")
+                    print("[Market Cash Flow]", collect_market_cash(PROJECT_DIR / "stock_data.db", daily_date=today))
+                except Exception as error:
+                    print(f"[Market Cash Flow Warning] storage maintenance continues: {type(error).__name__}")
                 try:
                     from stock_daily_history import collect
 
