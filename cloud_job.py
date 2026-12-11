@@ -458,7 +458,13 @@ def main():
                 try:
                     from index_daily_history import collect
 
-                    print("[Index Daily]", collect(PROJECT_DIR / "stock_data.db"))
+                    summary = collect(PROJECT_DIR / "stock_data.db")
+                    print("[Index Daily]", summary)
+                    from index_daily_structure import run as compute_index_structure
+
+                    structure = compute_index_structure(PROJECT_DIR / "stock_data.db",
+                                                        as_of=summary["last"], save=True)
+                    print("[Index Structure]", {key: val["structure"] for key, val in structure.items()})
                 except Exception as error:
                     print(f"[Index Daily Warning] 기존 결과 발행 계속: {error}")
             elif args.task == "sector-flow":
