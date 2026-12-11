@@ -364,6 +364,13 @@ class IntradayRelativeStrengthScanner:
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     values,
                 )
+            try:
+                from top60_turnover_features import capture_minutes
+
+                with sqlite3.connect(self.db_path, timeout=5) as conn:
+                    capture_minutes(conn, trade_date, ticker, rows, collected_at)
+            except Exception as error:
+                print(f"[Turnover Minutes Warning] {ticker}: {type(error).__name__}")
         return market, len(values)
 
     @staticmethod

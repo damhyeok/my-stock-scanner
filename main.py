@@ -197,6 +197,14 @@ def main():
             IntradayRelativeStrengthScanner(crawler).run()
         except Exception as e:
             print(f"[Intraday RS Warning] 상대강도 분석 오류가 발생했지만 주 분석은 계속합니다: {e}")
+        try:
+            from top60_turnover_features import run as run_turnover_features
+
+            turnover = run_turnover_features(crawler.db_path, crawler.target_date,
+                                             crawler._get_session_name(), save=True)
+            print("[Top60 Turnover]", {key: val for key, val in turnover.items() if key != "rows"})
+        except Exception as error:
+            print(f"[Top60 Turnover Warning] 기존 분석 계속: {type(error).__name__}")
         if crawler._get_session_name() == "정규장(16:00)":
             try:
                 from late_session_features import run as run_late_features

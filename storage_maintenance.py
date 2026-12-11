@@ -37,6 +37,8 @@ STOCK_DATA_RETENTION = {
     "daily_stocks": ("date", 260),
     "stock_news": ("date", 90),
     "intraday_stock_bars": ("trade_date", 60),
+    "stock_turnover_minutes": ("trade_date", 60),
+    "top60_turnover_features": ("trade_date", 260),
     "intraday_index_bars": ("trade_date", 260),
     "intraday_relative_strength_snapshots": ("trade_date", 260),
     "intraday_relative_strength_runs": ("trade_date", 260),
