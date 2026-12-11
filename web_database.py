@@ -67,6 +67,7 @@ DROP_TABLES = {
     "late_session_features",
     "stock_turnover_minutes",
     "top60_turnover_features",
+    "overnight_context",
     "stock_daily_history_progress",
     "stock_daily_history",
     "stock_daily_membership",

@@ -467,6 +467,16 @@ def main():
                     print("[Index Structure]", {key: val["structure"] for key, val in structure.items()})
                 except Exception as error:
                     print(f"[Index Daily Warning] 기존 결과 발행 계속: {error}")
+                try:
+                    from overnight_context import run as run_overnight_context
+
+                    today = datetime.now(KST).strftime("%Y%m%d")
+                    note = run_overnight_context(PROJECT_DIR / "stock_data.db", trade_date=today, save=True)
+                    print("[Overnight Context]", note["date"], "news=", note["news"].get("candidate_count", 0),
+                          "overnight_events=", len(note["events"]["overnight"]),
+                          "calendar=", note["events"]["status"])
+                except Exception as error:
+                    print(f"[Overnight Context Warning] 기존 결과 발행 계속: {type(error).__name__}")
             elif args.task == "sector-flow":
                 run_sector_flow()
             elif args.task == "bottom-model":

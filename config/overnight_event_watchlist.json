@@ -1,0 +1,13 @@
+{
+  "checked_on_kst": "2026-12-12",
+  "review_by_kst": "2026-12-31",
+  "coverage": "선별 일정: 미국 경제지표, FOMC 일정, 주요 기업 IR. 전체 일정 및 자동 갱신 아님.",
+  "events": [
+    {"id":"us-ppi-202611","kind":"economic","title":"미국 11월 생산자물가지수(PPI)","scheduled_at":"2026-12-15T08:30:00-05:00","source_url":"https://www.bls.gov/schedule/2026/12_sched_list.htm"},
+    {"id":"us-ip-202611","kind":"economic","title":"미국 산업생산·설비가동률","scheduled_at":"2026-12-16T09:15:00-05:00","source_url":"https://www.federalreserve.gov/newsevents/2026-December.htm"},
+    {"id":"mu-2027q1-call","kind":"earnings_call","title":"마이크론 회계연도 1분기 실적 콘퍼런스콜","scheduled_at":"2026-12-17T14:30:00-07:00","source_url":"https://investors.micron.com/news/press-release/2026/Micron-Technology-to-Report-Fiscal-First-Quarter-Results-on-December-17-2026/default.aspx"},
+    {"id":"us-gdp-2026q3-third","kind":"economic","title":"미국 3분기 GDP 3차 추정","scheduled_at":"2026-12-23T08:30:00-05:00","source_url":"https://www.bea.gov/news/schedule/full"},
+    {"id":"us-pce-202611","kind":"economic","title":"미국 11월 개인소득·소비지출(PCE 포함)","scheduled_at":"2026-12-23T08:30:00-05:00","source_url":"https://www.bea.gov/news/schedule/full"},
+    {"id":"fomc-minutes-20261209","kind":"central_bank","title":"12월 FOMC 의사록 공개","scheduled_at":"2026-12-30T14:00:00-05:00","source_url":"https://www.federalreserve.gov/newsevents/2026-December.htm"}
+  ]
+}
