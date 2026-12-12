@@ -323,7 +323,31 @@ def run_index_bar_collection():
 
 
 def run_market_betting():
-    run_market_betting_analysis(PROJECT_DIR / "stock_data.db")
+    return run_market_betting_analysis(PROJECT_DIR / "stock_data.db")
+
+
+def publish_close_analysis_packet(run_id):
+    from close_analysis_packet import SYNC_ROOT, store
+
+    db_path = PROJECT_DIR / "stock_data.db"
+    day = datetime.now(KST).strftime("%Y%m%d")
+    try:
+        from overnight_context import run as collect_overnight_context
+
+        collect_overnight_context(db_path, trade_date=day, save=True)
+    except Exception as error:
+        print(f"[Close Packet] overnight context unavailable: {type(error).__name__}")
+    try:
+        data = store(db_path, day, run_id)
+        print(f"[Close Packet] date={data['date']} rank_complete={data['rank_complete']} "
+              f"rows={len(data['stocks'])}")
+        if (SYNC_ROOT / "close-document-id").is_file():
+            subprocess.run(
+                [str(SYNC_ROOT / ".venv312/bin/python"), str(PROJECT_DIR / "close_analysis_packet.py"),
+                 "--date", data["date"], "--commit"], check=True, timeout=40,
+            )
+    except Exception as error:
+        print(f"[Close Packet Warning] existing scanner continues: {type(error).__name__}")
 
 
 def run_api_verification():
@@ -442,12 +466,15 @@ def main():
             )
             if args.task in ("full-analysis", "manual-analysis"):
                 scheduled_cron = run_full_analysis(manual=args.task == "manual-analysis")
+                receipt = None
                 try:
-                    run_market_betting()
+                    receipt = run_market_betting()
                 except Exception as error:
                     # The new decision-support engine must never prevent the
                     # existing scanner output from being published.
                     print(f"[Market Betting Warning] analysis failed; existing pipeline continues: {error}")
+                if args.task == "full-analysis" and scheduled_cron == "0 7 * * 1-5":
+                    publish_close_analysis_packet(receipt.run_id if receipt is not None else None)
             elif args.task == "morning-strength":
                 run_market_strength("morning")
             elif args.task == "afternoon-strength":
