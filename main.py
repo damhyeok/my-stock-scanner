@@ -177,6 +177,16 @@ def main():
     elif crawler.run() is False:
         print("[Skip] 시간외 데이터는 분석 대상에서 제외되어 이후 단계를 실행하지 않습니다.")
         return
+    elif not crawler.close_ranking_complete:
+        # These downstream scanners select the latest available Top60. Do not
+        # let an earlier intraday snapshot masquerade as today's close.
+        print("[KRX Close Top60] 검증 미완료: 종목 분석/리포트 생략; 독립 시장 분석은 계속")
+        if os.environ.get("SKIP_MARKET_STRENGTH", "").strip() != "1":
+            try:
+                run_market_strength(access_token=crawler.access_token)
+            except Exception as error:
+                report_market_strength_error(error)
+        return
 
     # Experimental news-first scan runs after prices but before the expensive
     # technical models. Original news collection and all timers remain unchanged.

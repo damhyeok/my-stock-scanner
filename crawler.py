@@ -13,7 +13,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from analysis_schedule import FULL_ANALYSIS_SESSION_BY_CRON
 from program_net_buy_scanner import ProgramNetBuyScanner
-from krx_close_snapshot import inspect_close_snapshot, rank_at_close
+from krx_close_snapshot import CloseRankingIncomplete, inspect_close_snapshot, rank_with_delayed_retry
 from rise_rankings import RISE_LARGE_CAP_CATEGORY, RISE_MARKET_CAP_MIN
 from sector_overrides import override_sector
 
@@ -39,6 +39,7 @@ class StockCrawler:
         self.kis_app_secret = os.environ.get("KIS_APP_SECRET", "")
         self.kis_base_url = "https://openapi.koreainvestment.com:9443" # 실전투자 도메인
         self.access_token = None
+        self.close_ranking_complete = True
         self.collected_at_kst = datetime.now(self.kst).strftime("%Y-%m-%d %H:%M:%S")
         
         self.target_date = self._resolve_target_date()
@@ -238,6 +239,7 @@ class StockCrawler:
             all_data = []
             regular_close = self._get_session_name() == "정규장(16:00)"
             close_cache = {}
+            late_close_tickers = set()
 
             def get_close(ticker):
                 if ticker not in close_cache:
@@ -246,9 +248,21 @@ class StockCrawler:
                             f"date={self.target_date} ticker={ticker}",
                             lambda: self._get_regular_close_snapshot(ticker, headers),
                         )
-                    except KisCloseRequestError:
+                    except KisCloseRequestError as error:
+                        if str(error) in {"no_regular_close_bar", "empty_minute_output"}:
+                            late_close_tickers.add(ticker)
                         close_cache[ticker] = None
                 return close_cache[ticker]
+
+            def retry_missing_close(ticker, check_only=False):
+                if check_only:
+                    return ticker in late_close_tickers
+                time.sleep(0.36)
+                try:
+                    close_cache[ticker] = self._get_regular_close_snapshot(ticker, headers)
+                    print(f"[KRX Close] {ticker} delayed retry recovered")
+                except KisCloseRequestError as error:
+                    print(f"[KRX Close] {ticker} delayed retry unresolved: {error}")
 
             def fetch_rank_range(min_price, max_price):
                 params = {
@@ -406,8 +420,8 @@ class StockCrawler:
             df_merged = df_merged.drop_duplicates(subset=['ticker'], keep='first')
             df_merged = self._exclude_exchange_traded_products(df_merged)
             if regular_close:
-                corrected = rank_at_close(
-                    df_merged.to_dict("records"), get_close,
+                corrected = rank_with_delayed_retry(
+                    df_merged.to_dict("records"), get_close, retry_missing_close, time.sleep,
                     report_issue=lambda ticker, reason: print(
                         f"[KRX Close] date={self.target_date} ticker={ticker} reason={reason}"
                     ),
@@ -1286,6 +1300,19 @@ class StockCrawler:
                 self.scheduled_cron or 'manual', category
             ))
             
+    def save_close_rank_status(self, status, reason=""):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS krx_close_rank_status (
+                    trade_date TEXT PRIMARY KEY, status TEXT NOT NULL,
+                    reason TEXT NOT NULL, checked_at_kst TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                INSERT OR REPLACE INTO krx_close_rank_status
+                (trade_date, status, reason, checked_at_kst) VALUES (?, ?, ?, ?)
+            """, (self.target_date, status, reason, datetime.now(self.kst).isoformat()))
+
     def run(self):
         print(f"========== {self.target_date} 데이터 크롤링 시작 ==========")
         session = self._get_session_name()
@@ -1300,7 +1327,17 @@ class StockCrawler:
             df_all = self.get_nxt_aftermarket_data()
             df_rise_top = df_all.iloc[0:0].copy()
         else:
-            df_market = self.get_market_data()
+            try:
+                df_market = self.get_market_data()
+            except CloseRankingIncomplete as error:
+                if session != "정규장(16:00)":
+                    raise
+                self.close_ranking_complete = False
+                self.save_close_rank_status("incomplete", str(error))
+                print(f"[KRX Close Top60] 검증 미완료; 기존 순위 보존: {error}")
+                df_market = pd.DataFrame(columns=[
+                    "ticker", "name", "close", "fluctuation_rate", "market_cap", "volume", "trading_value"
+                ])
             market_names = dict(zip(df_market['ticker'].astype(str).str.zfill(6), df_market['name'].fillna('')))
             df_investor = self.get_investor_data(df_market['ticker'], market_names)
         
@@ -1422,16 +1459,20 @@ class StockCrawler:
         df_inst_top = apply_sector(df_inst_top)
 
         # 거래대금 상위 60개 주식의 종목별 프로그램 순매수를 같은 시각 기준으로 저장합니다.
-        try:
-            ProgramNetBuyScanner(self).run(df_vol_top, session=session)
-        except Exception as error:
-            print(f"[Program Net Buy Warning] 프로그램 순매수 수집 실패: {error}")
+        if self.close_ranking_complete:
+            try:
+                ProgramNetBuyScanner(self).run(df_vol_top, session=session)
+            except Exception as error:
+                print(f"[Program Net Buy Warning] 프로그램 순매수 수집 실패: {error}")
         
         # --- DB 저장 ---
         print("DB에 데이터를 저장합니다...")
-        self.save_to_db(df_vol_top, 'VOLUME_TOP_60')
-        self.save_to_db(df_for_top, 'FOREIGN_TOP_30')
-        self.save_to_db(df_inst_top, 'INST_TOP_30')
+        if self.close_ranking_complete:
+            self.save_to_db(df_vol_top, 'VOLUME_TOP_60')
+            self.save_to_db(df_for_top, 'FOREIGN_TOP_30')
+            self.save_to_db(df_inst_top, 'INST_TOP_30')
+            if session == "정규장(16:00)":
+                self.save_close_rank_status("complete")
         # Isolate this optional ranking from the original snapshots and collectors.
         # New rise-only tickers need their own lookup, not df_all.iloc[0].
         if not is_nxt_afterhours:

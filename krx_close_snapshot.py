@@ -1,6 +1,26 @@
 """Price and KIS KRX cumulative turnover as of the regular close, not a live quote."""
 
 
+class CloseRankingIncomplete(RuntimeError):
+    def __init__(self, message, tickers=()):
+        super().__init__(message)
+        self.tickers = tuple(tickers)
+
+
+def rank_with_delayed_retry(rows, get_close, retry_missing, wait, **options):
+    """Keep the cached verified snapshots and recheck only unresolved contenders."""
+    try:
+        return rank_at_close(rows, get_close, **options)
+    except CloseRankingIncomplete as error:
+        pending = [ticker for ticker in error.tickers if retry_missing(ticker, check_only=True)]
+        if not pending:
+            raise
+    wait(120)
+    for ticker in pending:
+        retry_missing(ticker)
+    return rank_at_close(rows, get_close, **options)
+
+
 def _positive_int(value):
     try:
         result = int(str(value))
@@ -86,9 +106,14 @@ def rank_at_close(rows, get_close, limit=60, report_issue=None):
         verified.sort(key=lambda item: (-item["trading_value"], item["ticker"]))
         del verified[limit:]
     if len(verified) < limit:
-        raise RuntimeError(f"KRX close ranked data incomplete: {len(verified)}/{limit}")
+        raise CloseRankingIncomplete(
+            f"KRX close ranked data incomplete: {len(verified)}/{limit}",
+            (row["ticker"] for row in unresolved),
+        )
     floor = verified[-1]["trading_value"]
     blocking = [row["ticker"] for row in unresolved if row["trading_value"] >= floor]
     if blocking:
-        raise RuntimeError(f"KRX close snapshot missing for ranking candidates: {', '.join(blocking)}")
+        raise CloseRankingIncomplete(
+            f"KRX close snapshot missing for ranking candidates: {', '.join(blocking)}", blocking,
+        )
     return verified

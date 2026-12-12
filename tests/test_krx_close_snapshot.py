@@ -1,10 +1,18 @@
+import sqlite3
+import tempfile
 import unittest
+from datetime import timedelta, timezone
+from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pandas as pd
 import requests
 
 from crawler import KisCloseRequestError, StockCrawler
-from krx_close_snapshot import close_snapshot, inspect_close_snapshot, rank_at_close
+from krx_close_snapshot import (
+    CloseRankingIncomplete, close_snapshot, inspect_close_snapshot,
+    rank_at_close, rank_with_delayed_retry,
+)
 
 
 class CloseSnapshotTest(unittest.TestCase):
@@ -51,6 +59,62 @@ class CloseSnapshotTest(unittest.TestCase):
         self.assertEqual([r["ticker"] for r in result], ["B", "C"])
         self.assertEqual(result[1]["market_cap"], 9000)
         self.assertEqual(result[1]["fluctuation_rate"], -6.25)
+
+    def test_delayed_retry_only_queries_missing_contender(self):
+        rows = [self.candidate("A", 120), self.candidate("B", 115)]
+        data = {"A": None, "B": self.verified(115)}
+        retries = []
+        def refresh(ticker, check_only=False):
+            if check_only:
+                return data[ticker] is None
+            retries.append(ticker)
+            data[ticker] = self.verified(119)
+        wait = Mock()
+        result = rank_with_delayed_retry(rows, data.get, refresh, wait, limit=1)
+        self.assertEqual([r["ticker"] for r in result], ["A"])
+        self.assertEqual(retries, ["A"])
+        wait.assert_called_once_with(120)
+
+    def test_unresolved_close_is_never_replaced_with_live_quote(self):
+        rows = [self.candidate("A", 120), self.candidate("B", 115)]
+        data = {"A": None, "B": self.verified(115)}
+        wait = Mock()
+        refresh = Mock(side_effect=lambda ticker, check_only=False: check_only)
+        with self.assertRaises(CloseRankingIncomplete) as ctx:
+            rank_with_delayed_retry(rows, data.get, refresh, wait, limit=1)
+        self.assertEqual(ctx.exception.tickers, ("A",))
+        wait.assert_called_once_with(120)
+
+    def test_incomplete_close_without_delayed_candidate_does_not_wait(self):
+        rows = [self.candidate("A", 120)]
+        wait = Mock()
+        with self.assertRaises(CloseRankingIncomplete):
+            rank_with_delayed_retry(rows, lambda _: None, lambda *a, **kw: False, wait, limit=1)
+        wait.assert_not_called()
+
+    def test_crawler_keeps_independent_rise_collection_when_close_is_unverified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            crawler = StockCrawler.__new__(StockCrawler)
+            crawler.db_path = str(Path(directory) / "test.db")
+            crawler.target_date = "20261211"
+            crawler.kst = timezone(timedelta(hours=9))
+            crawler._get_session_name = Mock(return_value="정규장(16:00)")
+            crawler.get_market_data = Mock(side_effect=CloseRankingIncomplete("missing close", ["A"]))
+            crawler.get_investor_data = Mock(
+                return_value=pd.DataFrame(columns=["ticker", "foreign_net", "inst_net"])
+            )
+            crawler._exclude_exchange_traded_products = Mock(side_effect=lambda frame: frame)
+            crawler.get_rise_top_data = Mock(return_value=pd.DataFrame(columns=["ticker"]))
+            crawler.save_to_db = Mock()
+            self.assertTrue(crawler.run())
+            self.assertFalse(crawler.close_ranking_complete)
+            crawler.get_rise_top_data.assert_called_once()
+            self.assertEqual(crawler.save_to_db.call_count, 1)
+            self.assertNotEqual(crawler.save_to_db.call_args.args[1], "VOLUME_TOP_60")
+            with sqlite3.connect(crawler.db_path) as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT status, reason FROM krx_close_rank_status"
+                ).fetchone(), ("incomplete", "missing close"))
 
     def test_no_live_fallback_for_a_competitive_missing_candidate(self):
         rows = [self.candidate("A", 120), self.candidate("B", 115)]
