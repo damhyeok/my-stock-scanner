@@ -18,7 +18,7 @@ if __name__ == "__main__":
 
 from dotenv import load_dotenv
 
-from analysis_schedule import closest_full_analysis_cron
+from analysis_schedule import FULL_ANALYSIS_SLOTS, closest_full_analysis_cron
 from market_calendar import is_krx_closed
 from market_strength import MarketStrengthAnalyzer
 from program_ws_collector import ProgramTradeCollector
@@ -326,20 +326,27 @@ def run_market_betting():
     return run_market_betting_analysis(PROJECT_DIR / "stock_data.db")
 
 
-def publish_close_analysis_packet(run_id):
+def publish_close_analysis_packet(scheduled_cron, run_id):
     from close_analysis_packet import SYNC_ROOT, store
 
     db_path = PROJECT_DIR / "stock_data.db"
     day = datetime.now(KST).strftime("%Y%m%d")
-    try:
-        from overnight_context import run as collect_overnight_context
+    schedule = next(((minutes, label) for minutes, cron, label in FULL_ANALYSIS_SLOTS
+                     if cron == scheduled_cron), None)
+    if schedule is None:
+        return
+    minutes, label = schedule
+    slot = f"{minutes // 60:02d}:{minutes % 60:02d}"
+    if slot == "16:00":
+        try:
+            from overnight_context import run as collect_overnight_context
 
-        collect_overnight_context(db_path, trade_date=day, save=True)
-    except Exception as error:
-        print(f"[Close Packet] overnight context unavailable: {type(error).__name__}")
+            collect_overnight_context(db_path, trade_date=day, save=True)
+        except Exception as error:
+            print(f"[Close Packet] overnight context unavailable: {type(error).__name__}")
     try:
-        data = store(db_path, day, run_id)
-        print(f"[Close Packet] date={data['date']} rank_complete={data['rank_complete']} "
+        data = store(db_path, day, run_id, slot=slot, cron=scheduled_cron, session=label)
+        print(f"[Close Packet] date={data['date']} slot={data['slot']} rank_complete={data['rank_complete']} "
               f"rows={len(data['stocks'])}")
         if (SYNC_ROOT / "close-document-id").is_file():
             subprocess.run(
@@ -473,8 +480,8 @@ def main():
                     # The new decision-support engine must never prevent the
                     # existing scanner output from being published.
                     print(f"[Market Betting Warning] analysis failed; existing pipeline continues: {error}")
-                if args.task == "full-analysis" and scheduled_cron == "0 7 * * 1-5":
-                    publish_close_analysis_packet(receipt.run_id if receipt is not None else None)
+                if args.task == "full-analysis":
+                    publish_close_analysis_packet(scheduled_cron, receipt.run_id if receipt is not None else None)
             elif args.task == "morning-strength":
                 run_market_strength("morning")
             elif args.task == "afternoon-strength":

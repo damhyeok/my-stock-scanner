@@ -22,9 +22,9 @@ class ClosePacketTests(unittest.TestCase):
                 INSERT INTO market_betting_runs VALUES('2026-12-11','early',
                     '2026-12-11T15:47:10+09:00','BLOCK',0,'x');
                 CREATE TABLE daily_stocks(date,session,category,data_source,scheduled_cron,
-                    ticker,name,sector,trading_value);
+                    ticker,name,sector,trading_value,collected_at_kst);
                 INSERT INTO daily_stocks VALUES('20261211','15:00','VOLUME_TOP_60','KIS','x',
-                    '005930','not-close','sector',500);
+                    '005930','not-close','sector',500,'2026-12-11 15:00:00');
             """)
             data = packet(db, DAY, "early", NOW)
             self.assertFalse(data["rank_complete"])
@@ -40,12 +40,12 @@ class ClosePacketTests(unittest.TestCase):
                 CREATE TABLE krx_close_rank_status(trade_date,status,checked_at_kst);
                 INSERT INTO krx_close_rank_status VALUES('20261211','complete','2026-12-11T16:10:00+09:00');
                 CREATE TABLE daily_stocks(date,session,category,data_source,scheduled_cron,
-                    ticker,name,sector,trading_value);
+                    ticker,name,sector,trading_value,collected_at_kst);
                 CREATE TABLE late_session_features(trade_date,ticker,version,payload);
             """)
-            db.executemany("INSERT INTO daily_stocks VALUES(?,?,?,?,?,?,?,?,?)", [
+            db.executemany("INSERT INTO daily_stocks VALUES(?,?,?,?,?,?,?,?,?,?)", [
                 (DAY,SESSION,"VOLUME_TOP_60","KIS_KRX_CLOSE_PRE1540",CLOSE_CRON,
-                 f"{i:06d}","sample","sector",i)
+                 f"{i:06d}","sample","sector",i,"2026-12-11 16:00:00")
                 for i in range(60)
             ])
             db.execute("INSERT INTO late_session_features VALUES(?,?,?,?)",
@@ -84,3 +84,52 @@ class ClosePacketTests(unittest.TestCase):
         doc["title"] = "other document"
         with self.assertRaises(ValueError):
             sync(session, "a"*24, data, commit=True)
+
+    def test_intraday_captures_same_slot_does_not_show_close_metrics(self):
+        with sqlite3.connect(":memory:") as db:
+            db.executescript("""
+                CREATE TABLE daily_stocks(date,session,category,data_source,scheduled_cron,
+                    ticker,name,sector,trading_value,collected_at_kst);
+                CREATE TABLE intraday_relative_strength_snapshots(trade_date,session,cutoff_time,
+                    ticker,excess_return,matched_bars,classification);
+                INSERT INTO intraday_relative_strength_snapshots VALUES
+                    ('20261211','장중(09:30)','09:30','000059',2.5,30,'strong'),
+                    ('20261211','장중(09:30)','09:31','000058',99,31,'future');
+            """)
+            db.executemany("INSERT INTO daily_stocks VALUES(?,?,?,?,?,?,?,?,?,?)", [
+                (DAY,"장중(09:30)","VOLUME_TOP_60","KIS","30 0 * * 1-5",
+                 f"{i:06d}","sample","sector",i,"2026-12-11 09:30:00") for i in range(60)
+            ])
+            data = packet(db, DAY, None, NOW.replace(hour=9), slot="09:30",
+                          cron="30 0 * * 1-5", session="장중(09:30)")
+            self.assertEqual(len(data["stocks"]), 60)
+            self.assertEqual(data["stocks"][0]["relative"]["excess_return"], 2.5)
+            self.assertIsNone(data["stocks"][1]["relative"])
+            self.assertIn("장중 예비", render(data))
+            self.assertNotIn("종목별 마감 지표", render(data))
+            self.assertEqual(render(data).count("장중 상대강도:"), 12)
+
+    def test_history_keeps_earlier_slots_without_displacing_latest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, private = Path(temp) / "source.db", Path(temp) / "private.db"
+            sqlite3.connect(source).close()
+            store(source, DAY, None, now=NOW, private_path=private)
+            data = store(source, DAY, None, now=NOW, private_path=private,
+                         slot="09:30", cron="30 0 * * 1-5", session="장중(09:30)")
+            self.assertEqual(data["slot"], "16:00")
+            self.assertEqual([item["slot"] for item in data["history"]], ["09:30", "16:00"])
+            self.assertTrue(all(row["entered"] == "비교 불가" for row in data["history"]))
+
+    def test_morning_publish_cannot_overwrite_same_day_close(self):
+        with sqlite3.connect(":memory:") as db:
+            data = packet(db, DAY, None, NOW, slot="09:30",
+                          cron="30 0 * * 1-5", session="장중(09:30)")
+        session = Mock()
+        session.get.return_value.json.return_value = dict(
+            documentId="a"*24, title=TITLE, revisionId="revision",
+            body={"content": [{"endIndex": 130, "paragraph": {"elements": [
+                {"textRun": {"content": TITLE+"\n"+MARKER+"\n거래일: 2026-12-11\n회차: 16:00 KST (정규장 마감)\n"}}
+            ]}}]},
+        )
+        self.assertEqual(sync(session, "a"*24, data, commit=True), "older_slot_skipped")
+        session.post.assert_not_called()
