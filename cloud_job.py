@@ -19,6 +19,7 @@ if __name__ == "__main__":
 from dotenv import load_dotenv
 
 from analysis_schedule import FULL_ANALYSIS_SLOTS, closest_full_analysis_cron
+from analysis_slot_dispatch import SCHEDULED_ANALYSIS_TASKS, slot_start_delay
 from market_calendar import is_krx_closed
 from market_strength import MarketStrengthAnalyzer
 from program_ws_collector import ProgramTradeCollector
@@ -250,7 +251,7 @@ def push_outputs(task_name, scheduled_cron=None):
     push_reports(task_name)
 
 
-def run_full_analysis(manual=False):
+def run_full_analysis(manual=False, scheduled_slot=None):
     now = datetime.now(KST)
     env = os.environ.copy()
     env.pop("ANALYSIS_RUN_MODE", None)
@@ -261,7 +262,8 @@ def run_full_analysis(manual=False):
     if manual:
         env["ANALYSIS_RUN_MODE"] = "full"
     else:
-        scheduled_cron = closest_full_analysis_cron(now.hour, now.minute)
+        scheduled_cron = (scheduled_slot.cron if scheduled_slot is not None
+                          else closest_full_analysis_cron(now.hour, now.minute))
         env["GITHUB_EVENT_SCHEDULE"] = scheduled_cron
         if scheduled_cron == "30 2 * * 1-5":
             # 14시 누적 분석에서 API 조회 범위를 벗어나는 오전 값을 보존한다.
@@ -409,6 +411,7 @@ def main():
             "position-upsert",
             "position-remove",
             "storage-maintenance",
+            *SCHEDULED_ANALYSIS_TASKS,
         ],
     )
     parser.add_argument("--ticker")
@@ -422,6 +425,9 @@ def main():
     parser.add_argument("--trade-date")
     parser.add_argument("--session", default="정규장(16:00)")
     args = parser.parse_args()
+    scheduled_slot = SCHEDULED_ANALYSIS_TASKS.get(args.task)
+    if scheduled_slot is not None:
+        args.task = "full-analysis"
     scheduled_cron = None
 
     market_tasks = {
@@ -461,6 +467,13 @@ def main():
             run_api_verification()
     else:
         with file_lock(".cloud_data.lock"):
+            if scheduled_slot is not None:
+                started = datetime.now(KST)
+                delay = slot_start_delay(scheduled_slot, started)
+                if delay is None or is_krx_closed():
+                    print(f"[Analysis Slot] {scheduled_slot.label} skipped outside its session: {started.isoformat()}")
+                    return
+                print(f"[Analysis Slot] {scheduled_slot.label} started={started.isoformat()} delay_minutes={delay}")
             pull_latest()
             if args.task in ("full-analysis", "manual-analysis"):
                 refresh_storage_maintenance_timer()
@@ -472,7 +485,7 @@ def main():
                 PROJECT_DIR / "web_data.db", PROJECT_DIR / "stock_data.db"
             )
             if args.task in ("full-analysis", "manual-analysis"):
-                scheduled_cron = run_full_analysis(manual=args.task == "manual-analysis")
+                scheduled_cron = run_full_analysis(manual=args.task == "manual-analysis", scheduled_slot=scheduled_slot)
                 receipt = None
                 try:
                     receipt = run_market_betting()

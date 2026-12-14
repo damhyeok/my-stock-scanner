@@ -3,7 +3,7 @@ Description=Run stock analysis at 09:50 KST
 
 [Timer]
 OnCalendar=Mon..Fri *-*-* 09:50:00 Asia/Seoul
-Unit=stock-scanner@full-analysis.service
+Unit=stock-scanner@full-analysis-0950.service
 AccuracySec=1s
 Persistent=true
 
