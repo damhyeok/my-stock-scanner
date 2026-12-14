@@ -1,6 +1,6 @@
 {
-  "started_at_kst": "2026-12-11T18:32:48+09:00",
-  "completed_at_kst": "2026-12-11T18:35:08+09:00",
+  "started_at_kst": "2026-12-14T18:32:21+09:00",
+  "completed_at_kst": "2026-12-14T18:34:44+09:00",
   "policy": {
     "stock_data": {
       "etf_strength_display": [
@@ -63,6 +63,18 @@
         "trade_date",
         60
       ],
+      "stock_turnover_minutes": [
+        "trade_date",
+        60
+      ],
+      "top60_turnover_features": [
+        "trade_date",
+        260
+      ],
+      "overnight_context": [
+        "trade_date",
+        260
+      ],
       "intraday_index_bars": [
         "trade_date",
         260
@@ -76,6 +88,10 @@
         260
       ],
       "market_strength_snapshots": [
+        "trade_date",
+        260
+      ],
+      "market_cash_flow": [
         "trade_date",
         260
       ],
@@ -155,38 +171,42 @@
   },
   "disk": {
     "total_bytes": 48274628608,
-    "used_bytes_before": 11858341888,
-    "used_bytes_after": 11858345984,
-    "free_bytes_after": 36399505408,
-    "used_percent": 24.56,
+    "used_bytes_before": 11891412992,
+    "used_bytes_after": 11891412992,
+    "free_bytes_after": 36366438400,
+    "used_percent": 24.63,
     "status": "OK"
   },
   "databases": {
     "stock_data": {
       "path": "/home/ubuntu/my-stock-scanner/stock_data.db",
       "exists": true,
-      "bytes_before": 1002381312,
-      "bytes_after": 1002381312,
+      "bytes_before": 1009037312,
+      "bytes_after": 1009037312,
       "deleted_rows": {
         "etf_strength_display": 0,
         "etf_strength_opens": 0,
-        "etf_strength_minutes": 5910,
+        "etf_strength_minutes": 5940,
         "foreign_broker_daily": 0,
         "foreign_broker_universe": 0,
         "foreign_broker_closes": 0,
         "foreign_broker_attempts": 0,
-        "foreign_broker_runs": 20,
+        "foreign_broker_runs": 18,
         "etf_sector_snapshots": 0,
         "etf_sector_daily": 0,
         "etf_sector_holdings": 2142,
         "etf_sector_runs": 0,
         "daily_stocks": 0,
-        "stock_news": 737,
-        "intraday_stock_bars": 27232,
+        "stock_news": 743,
+        "intraday_stock_bars": 26561,
+        "stock_turnover_minutes": 0,
+        "top60_turnover_features": 0,
+        "overnight_context": 0,
         "intraday_index_bars": 0,
         "intraday_relative_strength_snapshots": 0,
         "intraday_relative_strength_runs": 0,
         "market_strength_snapshots": 0,
+        "market_cash_flow": 0,
         "stock_program_net_snapshots": 0,
         "stock_program_net_runs": 0,
         "sector_flow_windows": 0,
@@ -206,9 +226,9 @@
       "vacuumed": false,
       "sqlite": {
         "page_size": 4096,
-        "page_count": 244722,
-        "free_pages": 1227,
-        "free_ratio": 0.005013852452987471
+        "page_count": 246347,
+        "free_pages": 1217,
+        "free_ratio": 0.004940185997799851
       },
       "integrity": "ok"
     },
@@ -237,10 +257,10 @@
   "git": {
     "before": {
       "exists": true,
-      "count_objects": "count: 1031\nsize: 4132\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
+      "count_objects": "count: 1185\nsize: 4832\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
       "return_code": 0,
-      "loose_objects": 1031,
-      "loose_bytes": 4231168,
+      "loose_objects": 1185,
+      "loose_bytes": 4947968,
       "packed_bytes": 2388670464
     },
     "gc": {
@@ -250,10 +270,10 @@
     },
     "after": {
       "exists": true,
-      "count_objects": "count: 1031\nsize: 4132\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
+      "count_objects": "count: 1185\nsize: 4832\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
       "return_code": 0,
-      "loose_objects": 1031,
-      "loose_bytes": 4231168,
+      "loose_objects": 1185,
+      "loose_bytes": 4947968,
       "packed_bytes": 2388670464
     }
   }
