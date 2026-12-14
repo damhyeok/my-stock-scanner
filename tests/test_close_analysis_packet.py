@@ -14,6 +14,24 @@ NOW = datetime(2026, 12, 11, 16, 35, tzinfo=KST)
 
 
 class ClosePacketTests(unittest.TestCase):
+    def test_packet_handles_real_flow_and_news_rows_on_python38(self):
+        with sqlite3.connect(":memory:") as db:
+            db.executescript("""
+                CREATE TABLE market_cash_flow(trade_date,slot,phase,market_code,flow_observed_at_kst,
+                    individual_kis_raw,foreign_kis_raw,institution_kis_raw);
+                INSERT INTO market_cash_flow VALUES('20261211','16:00','closing_preview',
+                    '0001','2026-12-11T16:01:00+09:00',100,0,NULL);
+                CREATE TABLE overnight_context(trade_date,version,observed_at_kst,payload);
+            """)
+            ctx = dict(news={"items":[{"source_links":[{"link":"https://example.com/article"}]}]})
+            db.execute("INSERT INTO overnight_context VALUES(?,?,?,?)",
+                       (DAY,"overnight_context_v1","2026-12-11T16:02:00+09:00",json.dumps(ctx)))
+            data = packet(db, DAY, None, NOW)
+            self.assertEqual(data["cash_flow"][0]["individual"], "순매수")
+            self.assertEqual(data["cash_flow"][0]["foreign"], "0")
+            self.assertIsNone(data["cash_flow"][0]["institution"])
+            self.assertEqual(data["news"][0]["source_url"], "https://example.com/article")
+
     def test_no_fallback_to_intraday_or_stale_run(self):
         with sqlite3.connect(":memory:") as db:
             db.executescript("""

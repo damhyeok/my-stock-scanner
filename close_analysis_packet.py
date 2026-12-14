@@ -29,6 +29,12 @@ def by_key(rows, key, allowed):
     return {row[key]: fields(json.loads(row["payload"]), allowed) for row in rows}
 
 
+def flow_direction(value):
+    if value is None:
+        return None
+    return "순매수" if value > 0 else "순매도" if value < 0 else "0"
+
+
 def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSION):
     iso_day = datetime.strptime(day, "%Y%m%d").date().isoformat()
     close = slot == "16:00"
@@ -80,9 +86,9 @@ def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSI
     flow = pick("market_cash_flow", "market_code,flow_observed_at_kst,individual_kis_raw,foreign_kis_raw,institution_kis_raw",
                 "trade_date=? AND slot=? AND phase=? ORDER BY market_code",
                 (day, slot, "closing_preview" if close else "intraday"))
-    flow = [{key.removesuffix("_kis_raw"): ("순매수" if value > 0 else "순매도" if value < 0 else "0") if value is not None else None
-             for key, value in row.items() if key.endswith("_kis_raw")} |
-            fields(row, "market_code flow_observed_at_kst") for row in flow]
+    flow = [dict(fields(row, "market_code flow_observed_at_kst"),
+                 **{key: flow_direction(row[key + "_kis_raw"])
+                    for key in ("individual", "foreign", "institution")}) for row in flow]
     context = pick("overnight_context", "payload", "trade_date=? AND version='overnight_context_v1' "
                    "AND observed_at_kst<=? ORDER BY observed_at_kst DESC LIMIT 1",
                    (day, now.isoformat(timespec="seconds"))) if close else []
@@ -95,9 +101,9 @@ def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSI
                 market=market[0] if market else None, index=index, cash_flow=flow, stocks=stocks,
                 sectors=sorted(counts.items(), key=lambda v: (-v[1], v[0]))[:8],
                 context_at_kst=ctx.get("observed_at_kst"), news_status=news.get("status"),
-                news=[fields(item, "ticker name headline_claim first_seen published_at assessment headline_impact_points media_count")
-                      | {"source_url": next((s["link"] for s in item.get("source_links", [])
-                                              if str(s.get("link", "")).startswith("https://")), None)}
+                news=[dict(fields(item, "ticker name headline_claim first_seen published_at assessment headline_impact_points media_count"),
+                                         source_url=next((s["link"] for s in item.get("source_links", [])
+                                                          if str(s.get("link", "")).startswith("https://")), None))
                       for item in news.get("items", [])[:12]],
                 events_status=events.get("status"),
                 events=[fields(item, "title scheduled_at_kst source_url") for item in events.get("overnight", [])[:12]])
@@ -116,11 +122,13 @@ def render(data):
     close = slot == "16:00"
     lines = [TITLE, MARKER, "거래일: " + data["date"],
              f"회차: {slot} KST (" + ("정규장 마감" if close else "장중 예비·마감값 아님") + ")",
-             "자료 생성: " + data["captured_at_kst"],
+             ("원래 회차 처리 시각: " if data.get("reconstructed_at_kst") else "자료 생성: ") + data["captured_at_kst"],
              "종목 수집 시작(KST): " + fmt(data.get("stock_observed_at_kst")),
              ("Top60 마감 검증: " if close else "장중 Top60 수집: ")
              + ("완료" if data["rank_complete"] else "미완료 — 종목 판정 보류"),
              "시장 판정: " + (compact(data["market"]) if data["market"] else "미확인")]
+    if data.get("reconstructed_at_kst"):
+        lines.insert(5, "복구 생성: " + data["reconstructed_at_kst"] + " (저장된 회차를 재구성)")
     if close:
         lines.extend(["", "지수 구조 (일봉)"])
         lines.extend(f"{key}: {compact(value)}" for key, value in data["index"].items())
@@ -188,12 +196,14 @@ def latest(db, day):
 
 
 def store(db_path, day, run_id, *, now=None, private_path=None,
-          slot="16:00", cron=CLOSE_CRON, session=SESSION):
+          slot="16:00", cron=CLOSE_CRON, session=SESSION, recovered=False):
     now = now or datetime.now(KST)
     source = Path(db_path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(source, uri=True, timeout=5)) as db:
         db.execute("BEGIN")
         data = packet(db, day, run_id, now, slot=slot, cron=cron, session=session)
+    if recovered:
+        data["reconstructed_at_kst"] = datetime.now(KST).isoformat(timespec="seconds")
     private_path = private_path or SYNC_ROOT / "close-analysis.sqlite3"
     fd = os.open(private_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     os.close(fd)
