@@ -13,7 +13,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from analysis_schedule import FULL_ANALYSIS_SESSION_BY_CRON
 from program_net_buy_scanner import ProgramNetBuyScanner
-from krx_close_snapshot import CloseRankingIncomplete, inspect_close_snapshot, rank_with_delayed_retry
+from krx_close_snapshot import CloseRankingIncomplete, inspect_close_snapshot, rank_at_close, rank_with_delayed_retry
 from rise_rankings import RISE_LARGE_CAP_CATEGORY, RISE_MARKET_CAP_MIN
 from sector_overrides import override_sector
 
@@ -420,12 +420,20 @@ class StockCrawler:
             df_merged = df_merged.drop_duplicates(subset=['ticker'], keep='first')
             df_merged = self._exclude_exchange_traded_products(df_merged)
             if regular_close:
-                corrected = rank_with_delayed_retry(
-                    df_merged.to_dict("records"), get_close, retry_missing_close, time.sleep,
-                    report_issue=lambda ticker, reason: print(
-                        f"[KRX Close] date={self.target_date} ticker={ticker} reason={reason}"
-                    ),
-                )
+                candidates = df_merged.to_dict("records")
+                try:
+                    corrected = rank_with_delayed_retry(
+                        candidates, get_close, retry_missing_close, time.sleep,
+                        report_issue=lambda ticker, reason: print(
+                            f"[KRX Close] date={self.target_date} ticker={ticker} reason={reason}"
+                        ),
+                    )
+                except CloseRankingIncomplete:
+                    try:
+                        self.save_pending_close_ranking(candidates, close_cache)
+                    except sqlite3.Error as error:
+                        print(f"[KRX Close Recovery Warning] could not retain candidates: {type(error).__name__}")
+                    raise
                 df_merged = pd.DataFrame(corrected, columns=df_merged.columns)
             else:
                 df_merged = df_merged.sort_values('trading_value', ascending=False).head(60).copy()
@@ -1300,6 +1308,57 @@ class StockCrawler:
                 self.scheduled_cron or 'manual', category
             ))
             
+    def save_pending_close_ranking(self, candidates, snapshots):
+        fields = ("ticker", "name", "trading_value", "close", "market_cap", "prdy_vrss", "prdy_vrss_sign")
+        retained = [{key: row.get(key) for key in fields} for row in candidates]
+        payload = json.dumps({"candidates": retained, "snapshots": snapshots}, ensure_ascii=False)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS krx_close_pending (trade_date TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+            conn.execute("DELETE FROM krx_close_pending WHERE trade_date < ?", (self.target_date,))
+            conn.execute("INSERT OR REPLACE INTO krx_close_pending VALUES (?,?)", (self.target_date, payload))
+
+    def recover_close_ranking(self):
+        """Recheck missing exact KRX close bars against the original candidate universe."""
+        if self._get_session_name() != "정규장(16:00)":
+            raise ValueError("Recovery requires the scheduled close label")
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='krx_close_pending'").fetchone():
+                return False
+            source = conn.execute("SELECT payload FROM krx_close_pending WHERE trade_date=?", (self.target_date,)).fetchone()
+            status = conn.execute("SELECT status FROM krx_close_rank_status WHERE trade_date=?", (self.target_date,)).fetchone()
+        if not source or not status or status[0] != "incomplete":
+            return False
+        frozen = json.loads(source[0])
+        cached = {ticker: value for ticker, value in frozen["snapshots"].items() if value is not None}
+        headers = {"appkey": self.kis_app_key, "appsecret": self.kis_app_secret, "custtype": "P",
+                   "content-type": "application/json; charset=utf-8"}
+        def get_close(ticker):
+            if ticker not in cached:
+                time.sleep(0.36)
+                try:
+                    cached[ticker] = self._get_regular_close_snapshot(ticker, headers)
+                except KisCloseRequestError as error:
+                    print(f"[KRX Close Recovery] {ticker}: {error}")
+                    cached[ticker] = None
+            return cached[ticker]
+        ranked = rank_at_close(frozen["candidates"], get_close)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            sectors = {}
+            for ticker, sector in conn.execute(
+                "SELECT ticker,sector FROM daily_stocks WHERE date=? AND sector<>'' ORDER BY collected_at_kst",
+                (self.target_date,),
+            ):
+                sectors[ticker] = sector
+            for row in ranked:
+                row["sector"] = sectors.get(row["ticker"], "기타")
+                # Late recovery verifies price and turnover; do not invent flow/volume.
+                row.update(volume=None, foreign_net=None, inst_net=None)
+            self._save_rows(conn, pd.DataFrame(ranked), "VOLUME_TOP_60")
+            conn.execute("UPDATE krx_close_rank_status SET status='complete',reason='delayed_recovery',checked_at_kst=? "
+                         "WHERE trade_date=?", (datetime.now(self.kst).isoformat(), self.target_date))
+            conn.execute("DELETE FROM krx_close_pending WHERE trade_date=?", (self.target_date,))
+        return True
+
     def save_close_rank_status(self, status, reason=""):
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("""

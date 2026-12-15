@@ -37,6 +37,7 @@ RETENTION = {
     "etf_sector_holdings": ("trade_date", 30),
     "etf_sector_runs": ("trade_date", 30),
     "daily_stocks": ("date", 30),
+    "krx_close_rank_status": ("trade_date", 30),
     "stock_news": ("date", 15),
     "market_strength_snapshots": ("trade_date", 30),
     "web_market_strength2": ("trade_date", 30),
@@ -61,6 +62,7 @@ RETENTION = {
 }
 
 DROP_TABLES = {
+    "krx_close_pending",
     "market_cash_flow",
     "market_index_daily",
     "market_index_structure",

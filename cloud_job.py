@@ -235,6 +235,12 @@ def push_outputs(task_name, scheduled_cron=None):
         f"updated={watchlist_summary['updated']}, "
         f"failures={len(watchlist_summary['failures'])}"
     )
+    build_web_database(PROJECT_DIR / "stock_data.db", PROJECT_DIR / "web_data.db")
+    compress_web_database(
+        PROJECT_DIR / "web_data.db", PROJECT_DIR / "web_data.db.gz"
+    )
+    print("[Web Snapshot] published")
+    push_reports(task_name)
     if scheduled_cron == "0 7 * * 1-5":
         recovery = create_recovery_database(
             PROJECT_DIR / "stock_data.db",
@@ -244,11 +250,6 @@ def push_outputs(task_name, scheduled_cron=None):
             "[Recovery Snapshot] "
             f"source={recovery['source_bytes']}, compressed={recovery['compressed_bytes']}"
         )
-    build_web_database(PROJECT_DIR / "stock_data.db", PROJECT_DIR / "web_data.db")
-    compress_web_database(
-        PROJECT_DIR / "web_data.db", PROJECT_DIR / "web_data.db.gz"
-    )
-    push_reports(task_name)
 
 
 def run_full_analysis(manual=False, scheduled_slot=None):
@@ -561,6 +562,17 @@ def main():
             elif args.task == "market-betting":
                 run_market_betting()
             elif args.task == "storage-maintenance":
+                # Use the previous 16:00 candidate universe, never a new after-hours rank.
+                try:
+                    crawler = StockCrawler(db_path=str(PROJECT_DIR / "stock_data.db"))
+                    crawler.scheduled_cron = "0 7 * * 1-5"
+                    if not is_krx_closed() and crawler.recover_close_ranking():
+                        print("[KRX Close Recovery] verified ranking saved")
+                        build_web_database(PROJECT_DIR / "stock_data.db", PROJECT_DIR / "web_data.db")
+                        compress_web_database(PROJECT_DIR / "web_data.db", PROJECT_DIR / "web_data.db.gz")
+                        print("[Web Snapshot] recovered ranking published")
+                except Exception as error:
+                    print(f"[KRX Close Recovery Warning] {type(error).__name__}; maintenance continues")
                 try:
                     from market_cash_flow import collect as collect_market_cash
                     today = datetime.now(KST).strftime("%Y%m%d")
