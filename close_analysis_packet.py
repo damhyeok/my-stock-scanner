@@ -69,6 +69,12 @@ def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSI
     stocks = [dict(fields(row, "ticker name sector"), late=late.get(row["ticker"]),
                    relative=relative.get(row["ticker"]), turnover=cash_turn.get(row["ticker"]))
               for row in top] if verified else []
+    if close and not verified and late:
+        from closing_evidence import verified_universe
+        candidates, complete = verified_universe(db, day)
+        if not complete:
+            stocks = [dict(fields(row, "ticker name sector"), late=late[row["ticker"]], turnover=None)
+                      for row in candidates if row["ticker"] in late]
     index = by_key(pick("market_index_structure", "index_code,payload",
                        "trade_date=? AND version='daily_structure_v1'", (day,)),
                    "index_code", "as_of structure position support_zone resistance_zone upper_break_level lower_break_level") if close else {}
@@ -95,7 +101,7 @@ def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSI
     ctx = json.loads(context[0]["payload"]) if context else {}
     news = ctx.get("news", {})
     events = ctx.get("events", {})
-    counts = Counter(row["sector"] for row in stocks if row["sector"] and row["sector"] != "기타")
+    counts = Counter(row["sector"] for row in stocks if verified and row["sector"] and row["sector"] != "기타")
     return dict(date=iso_day, slot=slot, captured_at_kst=now.isoformat(timespec="seconds"), rank_complete=verified,
                 stock_observed_at_kst=top[0]["collected_at_kst"] if verified else None,
                 market=market[0] if market else None, index=index, cash_flow=flow, stocks=stocks,
@@ -129,6 +135,9 @@ def render(data):
              "시장 판정: " + (compact(data["market"]) if data["market"] else "미확인")]
     if data.get("reconstructed_at_kst"):
         lines.insert(5, "복구 생성: " + data["reconstructed_at_kst"] + " (저장된 회차를 재구성)")
+    if data.get("close_recovered_at_kst"):
+        lines.insert(5, "마감 순위 장후 검증: " + data["close_recovered_at_kst"]
+                     + " (16시 당시에는 미완료)")
     if close:
         lines.extend(["", "지수 구조 (일봉)"])
         lines.extend(f"{key}: {compact(value)}" for key, value in data["index"].items())
@@ -140,11 +149,13 @@ def render(data):
                   "US Tech 100 Cash: 분석 요청 시 별도 확인",
                   "", "업종 분포 (회차 Top60 내 종목 수)"])
     lines.append(", ".join(f"{name} {count}" for name, count in data["sectors"]) or "미확인")
-    lines.extend(["", "종목별 마감 지표 (거래대금 순서)",
+    heading = "종목별 마감 지표 (거래대금 순서)" if data["rank_complete"] else "종가 확인 종목 (순위 미확정, 후보 판정용 아님)"
+    lines.extend(["", heading,
                   "상대강도 단위: %p. 종가 위치·고점 대비 밀림 단위: %."] if close else
                  ["", "장중 종목 지표 (거래대금 상위 12개)", "상대강도는 분봉 기준의 지수 대비 초과 수익률(%p)."])
     for n, stock in enumerate(data["stocks"] if close else data["stocks"][:12], 1):
-        lines.append(f'{n}. {fmt(stock["name"])} ({stock["ticker"]}), {fmt(stock["sector"])}')
+        prefix = f"{n}. " if data["rank_complete"] else "- "
+        lines.append(f'{prefix}{fmt(stock["name"])} ({stock["ticker"]}), {fmt(stock["sector"])}')
         key, label = ("late", "장 후반") if close else ("relative", "장중 상대강도")
         lines.append(label + ": " + (compact(stock[key]) if stock.get(key) else "미확인"))
         lines.append("거래대금: " + (compact(stock["turnover"]) if stock["turnover"] else "미확인"))
@@ -192,7 +203,38 @@ def latest(db, day):
     if not rows:
         return None
     packets = [json.loads(row[0]) for row in rows]
-    return dict(packets[-1], history=summarize_history(packets))
+    result = dict(packets[-1], history=summarize_history(packets))
+    if result.get("slot") == "16:00" and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_close_recoveries'"
+    ).fetchone():
+        recovered = db.execute("SELECT payload FROM private_close_recoveries WHERE trade_date=?", (day,)).fetchone()
+        if recovered:
+            result.update(json.loads(recovered[0]))
+    return result
+
+
+def store_close_recovery(db_path, day, *, private_path=None, now=None):
+    """Keep the original 16:00 point-in-time record; add a separately timed amendment."""
+    now = now or datetime.now(KST)
+    with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)) as source:
+        source.execute("BEGIN")
+        later = packet(source, day, None, now)
+    if not later["rank_complete"]:
+        return False
+    path = Path(private_path or SYNC_ROOT / "close-analysis.sqlite3")
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(path, timeout=5)) as db, db:
+        first = db.execute("SELECT payload FROM private_analysis_slots WHERE trade_date=? AND slot='16:00'",
+                           (later["date"],)).fetchone()
+        if first is None or json.loads(first[0])["rank_complete"]:
+            return False
+        amendment = fields(later, "rank_complete stocks sectors stock_observed_at_kst")
+        amendment["close_recovered_at_kst"] = later["captured_at_kst"]
+        db.execute("CREATE TABLE IF NOT EXISTS private_close_recoveries (trade_date TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+        db.execute("INSERT OR REPLACE INTO private_close_recoveries VALUES (?,?)",
+                   (later["date"], json.dumps(amendment, ensure_ascii=False, allow_nan=False)))
+    return True
 
 
 def store(db_path, day, run_id, *, now=None, private_path=None,

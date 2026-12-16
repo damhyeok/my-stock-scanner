@@ -110,7 +110,8 @@ def compute(bars, index_bars, *, verified_close=None):
     return out
 
 
-def run(db_path, trade_date, *, save=False, exchanges=None, allow_legacy=False, now=None):
+def run(db_path, trade_date, *, save=False, exchanges=None, allow_legacy=False, now=None,
+        verified_candidates=None):
     trade_date = datetime.strptime(trade_date, "%Y%m%d").strftime("%Y%m%d")
     now = (now or datetime.now(KST)).astimezone(KST)
     if trade_date > now.strftime("%Y%m%d") or (trade_date == now.strftime("%Y%m%d") and now.hour < 16):
@@ -121,8 +122,9 @@ def run(db_path, trade_date, *, save=False, exchanges=None, allow_legacy=False, 
         conn.row_factory = sqlite3.Row
         top = conn.execute("SELECT ticker,name,close,data_source FROM daily_stocks "
                            "WHERE date=? AND session=? AND category='VOLUME_TOP_60' "
-                           "ORDER BY trading_value DESC,ticker", (trade_date, SESSION)).fetchall()
-        if len(top) != 60 or len({r["ticker"] for r in top}) != 60:
+                           "ORDER BY trading_value DESC,ticker", (trade_date, SESSION)).fetchall() if verified_candidates is None else verified_candidates
+        if (not top or len({r["ticker"] for r in top}) != len(top)
+                or (verified_candidates is None and len(top) != 60)):
             return {"date": trade_date, "status": "missing_or_incomplete_close_top60", "universe": len(top), "rows": []}
         legacy = any(r["data_source"] != VERIFIED for r in top)
         if legacy and not allow_legacy:
@@ -171,7 +173,8 @@ def run(db_path, trade_date, *, save=False, exchanges=None, allow_legacy=False, 
         "relative_strength_pp", "support_price", "close_location_pct", "drawdown_from_high_pct")}
     return {"date": trade_date, "status": "legacy_replay" if legacy else
             ("complete" if all(v == len(results) for v in counts.values()) else "partial"),
-            "universe": len(results), "counts": counts, "rows": results}
+            "universe": len(results), "counts": counts, "rows": results,
+            "partial_universe": verified_candidates is not None}
 
 
 if __name__ == "__main__":

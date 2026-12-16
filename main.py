@@ -181,6 +181,12 @@ def main():
         # These downstream scanners select the latest available Top60. Do not
         # let an earlier intraday snapshot masquerade as today's close.
         print("[KRX Close Top60] 검증 미완료: 종목 분석/리포트 생략; 독립 시장 분석은 계속")
+        try:
+            from closing_evidence import collect as collect_closing_evidence
+
+            collect_closing_evidence(crawler)
+        except Exception as error:
+            print(f"[Close Evidence Warning] independent analysis continues: {type(error).__name__}")
         if os.environ.get("SKIP_MARKET_STRENGTH", "").strip() != "1":
             try:
                 run_market_strength(access_token=crawler.access_token)

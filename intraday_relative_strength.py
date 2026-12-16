@@ -500,16 +500,16 @@ class IntradayRelativeStrengthScanner:
                 params=(trade_date, key, REGULAR_OPEN, cutoff_time),
             )
 
-    def run(self, trade_date=None, session=None):
+    def run(self, trade_date=None, session=None, *, collection_universe=None):
         trade_date = trade_date or self.crawler.target_date
         session = session or self.crawler._get_session_name()
         cutoff_time = session_cutoff(session)
-        universe = self._load_universe(trade_date, session)
+        universe = self._load_universe(trade_date, session) if collection_universe is None else collection_universe
         if universe.empty:
             print(f"[Intraday RS] {trade_date} {session}: 거래대금 Top 60 데이터가 없습니다.")
             return pd.DataFrame()
 
-        reconcile = cutoff_time == REGULAR_CLOSE and "16:00" in str(session)
+        reconcile = collection_universe is None and cutoff_time == REGULAR_CLOSE and "16:00" in str(session)
         failures = 0
         markets = {}
         for index_name in INDEX_CODES:
@@ -540,6 +540,10 @@ class IntradayRelativeStrengthScanner:
             except Exception as error:
                 failures += 1
                 print(f"[Intraday RS Warning] {ticker} 분봉 수집 실패: {error}")
+
+        if collection_universe is not None:
+            # Never publish a synthetic Top60 or overwrite official RS results.
+            return {"requested": len(universe), "collection_failures": failures}
 
         index_frames = {
             name: self._load_bars(

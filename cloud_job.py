@@ -329,8 +329,18 @@ def run_market_betting():
     return run_market_betting_analysis(PROJECT_DIR / "stock_data.db")
 
 
+def send_close_document(day):
+    from close_analysis_packet import SYNC_ROOT
+
+    if (SYNC_ROOT / "close-document-id").is_file():
+        subprocess.run(
+            [str(SYNC_ROOT / ".venv312/bin/python"), str(PROJECT_DIR / "close_analysis_packet.py"),
+             "--date", day, "--commit"], check=True, timeout=40,
+        )
+
+
 def publish_close_analysis_packet(scheduled_cron, run_id):
-    from close_analysis_packet import SYNC_ROOT, store
+    from close_analysis_packet import store
 
     db_path = PROJECT_DIR / "stock_data.db"
     day = datetime.now(KST).strftime("%Y%m%d")
@@ -351,13 +361,30 @@ def publish_close_analysis_packet(scheduled_cron, run_id):
         data = store(db_path, day, run_id, slot=slot, cron=scheduled_cron, session=label)
         print(f"[Close Packet] date={data['date']} slot={data['slot']} rank_complete={data['rank_complete']} "
               f"rows={len(data['stocks'])}")
-        if (SYNC_ROOT / "close-document-id").is_file():
-            subprocess.run(
-                [str(SYNC_ROOT / ".venv312/bin/python"), str(PROJECT_DIR / "close_analysis_packet.py"),
-                 "--date", data["date"], "--commit"], check=True, timeout=40,
-            )
+        send_close_document(data["date"])
     except Exception as error:
         print(f"[Close Packet Warning] existing scanner continues: {type(error).__name__}")
+
+
+def finish_close_recovery(crawler):
+    from closing_evidence import collect
+    from close_analysis_packet import store_close_recovery
+
+    try:
+        collect(crawler)
+    except Exception as error:
+        print(f"[Close Recovery Evidence Warning] {type(error).__name__}; missing metrics remain unavailable")
+    try:
+        from top60_turnover_features import run as build_turnover
+
+        build_turnover(crawler.db_path, crawler.target_date, "정규장(16:00)", save=True)
+    except Exception as error:
+        print(f"[Close Recovery Turnover Warning] {type(error).__name__}")
+    try:
+        if store_close_recovery(crawler.db_path, crawler.target_date):
+            send_close_document(datetime.strptime(crawler.target_date, "%Y%m%d").date().isoformat())
+    except Exception as error:
+        print(f"[Close Recovery Document Warning] {type(error).__name__}; maintenance continues")
 
 
 def run_api_verification():
@@ -571,6 +598,7 @@ def main():
                         build_web_database(PROJECT_DIR / "stock_data.db", PROJECT_DIR / "web_data.db")
                         compress_web_database(PROJECT_DIR / "web_data.db", PROJECT_DIR / "web_data.db.gz")
                         print("[Web Snapshot] recovered ranking published")
+                        finish_close_recovery(crawler)
                 except Exception as error:
                     print(f"[KRX Close Recovery Warning] {type(error).__name__}; maintenance continues")
                 try:
