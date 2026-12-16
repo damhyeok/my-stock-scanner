@@ -11,11 +11,32 @@ import requests
 from crawler import KisCloseRequestError, StockCrawler
 from krx_close_snapshot import (
     CloseRankingIncomplete, close_snapshot, inspect_close_snapshot,
-    rank_at_close, rank_with_delayed_retry,
+    rank_at_close, rank_with_delayed_retry, inspect_intraday_close_fallback,
 )
 
 
 class CloseSnapshotTest(unittest.TestCase):
+    def test_alternate_close_requires_actual_auction_and_matching_execution(self):
+        today = "20261216"
+        rows = [dict(stck_bsop_date=today, stck_cntg_hour=f"15{i:02d}00",
+                     stck_prpr="110" if i >= 30 else "100",
+                     acml_tr_pbmn="1200" if i >= 30 else "1000", cntg_vol="4" if i == 30 else "0")
+                for i in range(29, 40)]
+        def compute(data, trades):
+            return inspect_intraday_close_fallback(dict(rt_cd="0", output2=data),
+                                                  dict(rt_cd="0", output2=trades), today)
+        tick = dict(stck_cntg_hour="153017", stck_pbpr="110")
+        self.assertEqual(compute(rows, [tick]), {"close": 110, "trading_value": 1200})
+        self.assertEqual(compute(rows, [dict(stck_cntg_hour="153017",stck_prpr="110")]),
+                         {"close": 110, "trading_value": 1200})
+        self.assertIsNone(compute(rows, [dict(tick, stck_prpr="109")]))
+        self.assertIsNone(compute(rows, [dict(tick, stck_pbpr="111")]))
+        self.assertIsNone(compute(rows, [dict(tick, stck_cntg_hour="154001")]))
+        self.assertIsNone(compute(rows, [dict(tick, stck_bsop_date="20261215")]))
+        self.assertIsNone(compute(rows[:1]+rows[2:], [tick]))
+        fake = [dict(row, cntg_vol="0") for row in rows]
+        self.assertIsNone(compute(fake, [tick]))
+
     def test_only_exact_krx_close_and_cutoff_turnover_are_used(self):
         row = dict(stck_bsop_date="20261204", stck_cntg_hour="153000",
                    stck_prpr="41450", cntg_vol="36990", acml_tr_pbmn="97567371700")

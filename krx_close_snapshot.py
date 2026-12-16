@@ -62,6 +62,50 @@ def close_snapshot(payload, trade_date):
     return inspect_close_snapshot(payload, trade_date)[0]
 
 
+def inspect_intraday_close_fallback(minutes, executions, trade_date):
+    """Verify the actual auction print, not the flat synthetic post-auction bars."""
+    minute_rows = minutes.get("output2")
+    trade_rows = executions.get("output2")
+    if (minutes.get("rt_cd") != "0" or executions.get("rt_cd") != "0"
+            or not isinstance(minute_rows, list) or not isinstance(trade_rows, list)
+            or any(not isinstance(row, dict) for row in minute_rows + trade_rows)):
+        return None
+    expected = {f"15{minute:02d}00" for minute in range(29, 40)}
+    window = [row for row in minute_rows if row.get("stck_bsop_date") == trade_date
+              and row.get("stck_cntg_hour") in expected]
+    by_time = {row["stck_cntg_hour"]: row for row in window}
+    if len(window) != len(expected) or by_time.keys() != expected:
+        return None
+    post = [by_time[t] for t in sorted(expected - {"152900"})]
+    actual = [row for row in post if _positive_int(row.get("cntg_vol"))]
+    if not actual:
+        return None
+    last = actual[-1]
+    minute = last["stck_cntg_hour"]
+    price = _positive_int(last.get("stck_prpr"))
+    amount = _positive_int(last.get("acml_tr_pbmn"))
+    previous = _positive_int(by_time["152900"].get("acml_tr_pbmn"))
+    if not price or not amount or not previous or amount <= previous:
+        return None
+    for row in post:
+        if row["stck_cntg_hour"] > minute and (_positive_int(row.get("stck_prpr")) != price
+                or _positive_int(row.get("acml_tr_pbmn")) != amount
+                or str(row.get("cntg_vol")) != "0"):
+            return None
+    trades = [row for row in trade_rows
+              if isinstance(row.get("stck_cntg_hour"), str) and len(row["stck_cntg_hour"]) == 6
+              and row["stck_cntg_hour"].isdigit() and "153000" <= row["stck_cntg_hour"] < "154000"
+              and row.get("stck_bsop_date", trade_date) == trade_date]
+    if not trades:
+        return None
+    trade = max(trades, key=lambda row: row["stck_cntg_hour"])
+    trade_prices = [_positive_int(trade[key]) for key in ("stck_prpr", "stck_pbpr") if key in trade]
+    if (trade["stck_cntg_hour"][:4] != minute[:4] or not trade_prices
+            or any(value != price for value in trade_prices)):
+        return None
+    return {"close": price, "trading_value": amount}
+
+
 def _reference_price(row):
     # Use the coherent comparison base of the candidate quote. The minute
     # response's output1 header is not tied to the requested historical date.

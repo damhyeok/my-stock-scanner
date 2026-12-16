@@ -13,7 +13,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from analysis_schedule import FULL_ANALYSIS_SESSION_BY_CRON
 from program_net_buy_scanner import ProgramNetBuyScanner
-from krx_close_snapshot import CloseRankingIncomplete, inspect_close_snapshot, rank_at_close, rank_with_delayed_retry
+from krx_close_snapshot import (CloseRankingIncomplete, inspect_close_snapshot,
+                                inspect_intraday_close_fallback, rank_at_close, rank_with_delayed_retry)
 from rise_rankings import RISE_LARGE_CAP_CATEGORY, RISE_MARKET_CAP_MIN
 from sector_overrides import override_sector
 
@@ -219,6 +220,36 @@ class StockCrawler:
                 if attempt == 3 or not error.retryable:
                     raise
 
+    def _get_regular_close_with_fallback(self, ticker, headers):
+        try:
+            return self._get_regular_close_snapshot(ticker, headers)
+        except KisCloseRequestError as original:
+            if str(original) not in {"no_regular_close_bar", "empty_minute_output"}:
+                raise
+            now = datetime.now(self.kst)
+            # Both alternate endpoints are today-only. Never use them for a replay.
+            if now.strftime("%Y%m%d") != self.target_date or now.strftime("%H:%M") < "15:40":
+                raise
+            params = {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": ticker, "FID_INPUT_HOUR_1": "153959"}
+            root = f"{self.kis_base_url}/uapi/domestic-stock/v1/quotations/"
+            try:
+                time.sleep(0.36)
+                minute, _ = self._close_kis_json(
+                    root + "inquire-time-itemchartprice", dict(headers, tr_id="FHKST03010200"),
+                    dict(params, FID_PW_DATA_INCU_YN="N", FID_ETC_CLS_CODE=""), 8)
+                time.sleep(0.36)
+                trades, _ = self._close_kis_json(
+                    root + "inquire-time-itemconclusion", dict(headers, tr_id="FHPST01060000"), params, 8)
+            except KisCloseRequestError as error:
+                print(f"[KRX Close Fallback] {ticker} unavailable: {error}")
+                raise original from None
+            snapshot = inspect_intraday_close_fallback(minute, trades, self.target_date)
+            if snapshot is None:
+                print(f"[KRX Close Fallback] {ticker} did not verify")
+                raise
+            print(f"[KRX Close Fallback] {ticker} same-day auction verified")
+            return snapshot
+
     def get_market_data(self):
         """KIS 거래대금 순위를 연속 조회해 주식 상위 60종목을 가져옵니다."""
         print(f"[{self.target_date}] 시장 데이터(OHLCV, 시가총액) 수집 중 (한국투자증권 API)...")
@@ -246,7 +277,7 @@ class StockCrawler:
                     try:
                         close_cache[ticker] = self._retry_close_request(
                             f"date={self.target_date} ticker={ticker}",
-                            lambda: self._get_regular_close_snapshot(ticker, headers),
+                            lambda: self._get_regular_close_with_fallback(ticker, headers),
                         )
                     except KisCloseRequestError as error:
                         if str(error) in {"no_regular_close_bar", "empty_minute_output"}:
@@ -259,7 +290,7 @@ class StockCrawler:
                     return ticker in late_close_tickers
                 time.sleep(0.36)
                 try:
-                    close_cache[ticker] = self._get_regular_close_snapshot(ticker, headers)
+                    close_cache[ticker] = self._get_regular_close_with_fallback(ticker, headers)
                     print(f"[KRX Close] {ticker} delayed retry recovered")
                 except KisCloseRequestError as error:
                     print(f"[KRX Close] {ticker} delayed retry unresolved: {error}")
@@ -1336,7 +1367,7 @@ class StockCrawler:
             if ticker not in cached:
                 time.sleep(0.36)
                 try:
-                    cached[ticker] = self._get_regular_close_snapshot(ticker, headers)
+                    cached[ticker] = self._get_regular_close_with_fallback(ticker, headers)
                 except KisCloseRequestError as error:
                     print(f"[KRX Close Recovery] {ticker}: {error}")
                     cached[ticker] = None
