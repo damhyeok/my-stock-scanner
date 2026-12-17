@@ -1,6 +1,6 @@
 {
-  "started_at_kst": "2026-12-16T18:32:17+09:00",
-  "completed_at_kst": "2026-12-16T18:34:40+09:00",
+  "started_at_kst": "2026-12-17T18:32:24+09:00",
+  "completed_at_kst": "2026-12-17T18:34:53+09:00",
   "policy": {
     "stock_data": {
       "etf_strength_display": [
@@ -171,34 +171,34 @@
   },
   "disk": {
     "total_bytes": 48274628608,
-    "used_bytes_before": 11912642560,
-    "used_bytes_after": 11912642560,
-    "free_bytes_after": 36345208832,
-    "used_percent": 24.68,
+    "used_bytes_before": 11956023296,
+    "used_bytes_after": 11956023296,
+    "free_bytes_after": 36301828096,
+    "used_percent": 24.77,
     "status": "OK"
   },
   "databases": {
     "stock_data": {
       "path": "/home/ubuntu/my-stock-scanner/stock_data.db",
       "exists": true,
-      "bytes_before": 1035677696,
-      "bytes_after": 1035677696,
+      "bytes_before": 1045630976,
+      "bytes_after": 1045630976,
       "deleted_rows": {
         "etf_strength_display": 0,
         "etf_strength_opens": 0,
-        "etf_strength_minutes": 5940,
+        "etf_strength_minutes": 5760,
         "foreign_broker_daily": 0,
         "foreign_broker_universe": 0,
         "foreign_broker_closes": 0,
         "foreign_broker_attempts": 0,
-        "foreign_broker_runs": 18,
+        "foreign_broker_runs": 20,
         "etf_sector_snapshots": 0,
         "etf_sector_daily": 0,
         "etf_sector_holdings": 2142,
         "etf_sector_runs": 0,
         "daily_stocks": 0,
-        "stock_news": 1506,
-        "intraday_stock_bars": 26379,
+        "stock_news": 1310,
+        "intraday_stock_bars": 30623,
         "stock_turnover_minutes": 0,
         "top60_turnover_features": 0,
         "overnight_context": 0,
@@ -226,24 +226,24 @@
       "vacuumed": false,
       "sqlite": {
         "page_size": 4096,
-        "page_count": 252851,
-        "free_pages": 1341,
-        "free_ratio": 0.005303518673052509
+        "page_count": 255281,
+        "free_pages": 1456,
+        "free_ratio": 0.005703518867444111
       },
       "integrity": "ok"
     },
     "program_snapshots": {
       "path": "/home/ubuntu/my-stock-scanner/program_snapshots.db",
       "exists": true,
-      "bytes_before": 180224,
-      "bytes_after": 180224,
+      "bytes_before": 184320,
+      "bytes_after": 184320,
       "deleted_rows": {
         "market_program_snapshots": 0
       },
       "vacuumed": false,
       "sqlite": {
         "page_size": 4096,
-        "page_count": 44,
+        "page_count": 45,
         "free_pages": 0,
         "free_ratio": 0.0
       },
@@ -257,10 +257,10 @@
   "git": {
     "before": {
       "exists": true,
-      "count_objects": "count: 1417\nsize: 5796\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
+      "count_objects": "count: 1533\nsize: 6296\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
       "return_code": 0,
-      "loose_objects": 1417,
-      "loose_bytes": 5935104,
+      "loose_objects": 1533,
+      "loose_bytes": 6447104,
       "packed_bytes": 2388670464
     },
     "gc": {
@@ -270,10 +270,10 @@
     },
     "after": {
       "exists": true,
-      "count_objects": "count: 1417\nsize: 5796\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
+      "count_objects": "count: 1533\nsize: 6296\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
       "return_code": 0,
-      "loose_objects": 1417,
-      "loose_bytes": 5935104,
+      "loose_objects": 1533,
+      "loose_bytes": 6447104,
       "packed_bytes": 2388670464
     }
   }
