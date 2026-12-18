@@ -14,6 +14,13 @@ SESSION = "정규장(16:00)"
 TITLE = "주식 스캐너 - 종가베팅 분석 자료"
 MARKER = "[SCANNER-PRIVATE-CLOSE-PACKET-V1]"
 SYNC_ROOT = Path("/home/ubuntu/scanner-docs-sync")
+CONTEXT_LINKS = (
+    "https://www.cmegroup.com/markets/equities/nasdaq/e-mini-nasdaq-100.quotes.html",
+    "https://www.investing.com/indices/nq-100-futures?cid=1175151",
+    "https://www.bls.gov/schedule/",
+    "https://www.bea.gov/news/schedule",
+    "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+)
 
 
 def select(db, table, sql, args):
@@ -35,6 +42,51 @@ def flow_direction(value):
     return "순매수" if value > 0 else "순매도" if value < 0 else "0"
 
 
+def verified_turnover(value, existing=None):
+    """Add only an individually verified KRX regular-session turnover."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not 0 < value < 10**17 or value != int(value)):
+        return existing
+    result = dict(existing or {})
+    result.update({"정규장 거래대금(억원)": round(value / 100_000_000, 2),
+                   "정규장 1,500억원 충족": value >= 150_000_000_000,
+                   "기준": "KRX 정규장 종료, 누적 거래대금"})
+    return result
+
+
+def event_metadata(ctx):
+    events = ctx.get("events", {})
+    return dict(event_window_start_kst=ctx.get("risk_window_start_kst"),
+                next_open_kst=ctx.get("next_open_kst"),
+                events_checked_on_kst=events.get("checked_on_kst"),
+                events_review_by_kst=events.get("review_by_kst"),
+                events_coverage=events.get("coverage"))
+
+
+def enrich_saved_close(db, data):
+    """Restore display evidence from the frozen inputs, without changing the saved verdict."""
+    if data.get("slot") != "16:00":
+        return data
+    day = date.fromisoformat(data["date"]).strftime("%Y%m%d")
+    db.row_factory = sqlite3.Row
+    revised = dict(data)
+    if not data["rank_complete"]:
+        frozen = select(db, "krx_close_pending",
+                        "SELECT payload FROM krx_close_pending WHERE trade_date=?", (day,))
+        if frozen:
+            snapshots = json.loads(frozen[0]["payload"])["snapshots"]
+            revised["stocks"] = [
+                dict(stock, turnover=verified_turnover((snapshots.get(stock["ticker"]) or {}).get("trading_value"),
+                                                       stock.get("turnover")))
+                for stock in data["stocks"]]
+    contexts = select(db, "overnight_context",
+                      "SELECT payload FROM overnight_context WHERE trade_date=? AND version='overnight_context_v1' "
+                      "AND observed_at_kst<=? ORDER BY observed_at_kst DESC LIMIT 1", (day, data["captured_at_kst"]))
+    if contexts:
+        revised.update(event_metadata(json.loads(contexts[0]["payload"])))
+    return revised
+
+
 def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSION):
     iso_day = datetime.strptime(day, "%Y%m%d").date().isoformat()
     close = slot == "16:00"
@@ -49,7 +101,7 @@ def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSI
         return select(db, table, f"SELECT {cols} FROM {table} WHERE {where}", args)
     rank = pick("krx_close_rank_status", "status,checked_at_kst",
                 "trade_date=?", (day,)) if close else []
-    top = pick("daily_stocks", "ticker,name,sector,collected_at_kst",
+    top = pick("daily_stocks", "ticker,name,sector,collected_at_kst,trading_value",
                "date=? AND session=? AND category='VOLUME_TOP_60' "
                "AND data_source=? AND scheduled_cron=? AND collected_at_kst>=? AND collected_at_kst<=? "
                "ORDER BY trading_value DESC,ticker LIMIT 61",
@@ -67,13 +119,16 @@ def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSI
                            "trade_date=? AND session=? AND version='kis_cutoff_v1'", (day, session)),
                        "ticker", "cutoff kis_reached_1500eok regular_only_reached_1500eok regular_scope prior_same_slot_samples kis_same_slot_multiple")
     stocks = [dict(fields(row, "ticker name sector"), late=late.get(row["ticker"]),
-                   relative=relative.get(row["ticker"]), turnover=cash_turn.get(row["ticker"]))
+                   relative=relative.get(row["ticker"]),
+                   turnover=verified_turnover(row["trading_value"], cash_turn.get(row["ticker"]))
+                   if close else cash_turn.get(row["ticker"]))
               for row in top] if verified else []
     if close and not verified and late:
         from closing_evidence import verified_universe
         candidates, complete = verified_universe(db, day)
         if not complete:
-            stocks = [dict(fields(row, "ticker name sector"), late=late[row["ticker"]], turnover=None)
+            stocks = [dict(fields(row, "ticker name sector"), late=late[row["ticker"]],
+                           turnover=verified_turnover(row["trading_value"]))
                       for row in candidates if row["ticker"] in late]
     index = by_key(pick("market_index_structure", "index_code,payload",
                        "trade_date=? AND version='daily_structure_v1'", (day,)),
@@ -111,7 +166,7 @@ def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSI
                                          source_url=next((s["link"] for s in item.get("source_links", [])
                                                           if str(s.get("link", "")).startswith("https://")), None))
                       for item in news.get("items", [])[:12]],
-                events_status=events.get("status"),
+                events_status=events.get("status"), **event_metadata(ctx),
                 events=[fields(item, "title scheduled_at_kst source_url") for item in events.get("overnight", [])[:12]])
 
 
@@ -146,10 +201,15 @@ def render(data):
     lines.extend(["", "시장 수급 방향 (잠정값)"])
     lines.extend([compact(row) for row in data["cash_flow"]] or ["미확인"])
     lines.extend(["베이시스·프로그램·국내선물: 이 문서에서 미확인",
-                  "US Tech 100 Cash: 분석 요청 시 별도 확인",
+                  "", "미국 기술주 지표 (분석 요청 시 확인, 자동 수집 아님)",
+                  "우선: CME Nasdaq-100 선물(NQ). 계약월, 등락률·직전 1시간 변화, 시세 기준 시각·조회 시각(KST), 지연 여부, 출처를 확인.",
+                  "CME NQ: https://www.cmegroup.com/markets/equities/nasdaq/e-mini-nasdaq-100.quotes.html",
+                  "대체 참고: US Tech 100 Cash. NQ와 다른 지표이며, 조회한 값을 16시 값으로 소급하지 않음.",
+                  "US Tech 100 Cash: https://www.investing.com/indices/nq-100-futures?cid=1175151",
+                  "시각이나 직전 1시간 값을 확인하지 못하면 미확인. 기준이 확인된 값만 판단에 사용.",
                   "", "업종 분포 (회차 Top60 내 종목 수)"])
     lines.append(", ".join(f"{name} {count}" for name, count in data["sectors"]) or "미확인")
-    heading = "종목별 마감 지표 (거래대금 순서)" if data["rank_complete"] else "종가 확인 종목 (순위 미확정, 후보 판정용 아님)"
+    heading = "종목별 마감 지표 (거래대금 순서)" if data["rank_complete"] else "개별 종가 확인 종목 (확정 Top60 아님)"
     lines.extend(["", heading,
                   "상대강도 단위: %p. 종가 위치·고점 대비 밀림 단위: %."] if close else
                  ["", "장중 종목 지표 (거래대금 상위 12개)", "상대강도는 분봉 기준의 지수 대비 초과 수익률(%p)."])
@@ -162,10 +222,23 @@ def render(data):
     if not data["stocks"]:
         lines.append("확정 순위 미확인")
     if close:
+        if not data["rank_complete"]:
+            lines.append("개별 확인값은 참고할 수 있지만, 이 목록으로 최종 Top60 또는 매수 후보를 확정하지 않음.")
         lines.extend(["", "뉴스 (제목 기반 미검증, 참고용)", fmt(data["context_at_kst"]), fmt(data["news_status"])])
         lines.extend(compact(item) for item in data["news"])
-        lines.extend(["", "다음 거래일 시가 전 주요 일정 (선정 출처만)", fmt(data["events_status"])])
+        lines.extend(["", "다음 거래일 시가 전 주요 일정",
+                      "위험 구간(KST): " + fmt(data.get("event_window_start_kst")) + " ~ " + fmt(data.get("next_open_kst")),
+                      "자동 자료 확인 범위: " + fmt(data.get("events_coverage")),
+                      "선정 목록 확인일·검토 기한(KST): " + fmt(data.get("events_checked_on_kst")) + " / " + fmt(data.get("events_review_by_kst")),
+                      "수집 상태: " + fmt(data["events_status"])])
         lines.extend(compact(item) for item in data["events"])
+        if not data["events"]:
+            lines.append("선정 목록에서 확인된 일정 없음. 전체 이벤트가 없다는 뜻은 아님.")
+        lines.extend(["추가 확인: 미국 물가·고용은 BLS, GDP·PCE는 BEA, FOMC는 연준, 기업 실적은 해당 기업 IR 일정.",
+                      "BLS: https://www.bls.gov/schedule/",
+                      "BEA: https://www.bea.gov/news/schedule",
+                      "연준: https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"])
+        lines.append("종합 판단: 시장 환경, 종목 근거, 다음 시가 전 이벤트 위험을 각각 확인. 근거가 빠진 항목은 추정하지 않음.")
     if data.get("history"):
         lines.extend(["", "오늘 회차별 요약 (KST, 완료된 회차만)"])
         for item in data["history"]:
@@ -287,10 +360,17 @@ def sync(session, document_id, data, *, commit):
         return "unchanged"
     if not commit:
         return "would_update"
+    requests = [{"deleteContentRange": {"range": {"startIndex": 1, "endIndex": content[-1]["endIndex"] - 1}}},
+                {"insertText": {"location": {"index": 1}, "text": new}}]
+    for link in CONTEXT_LINKS:
+        offset = new.find(link)
+        if offset >= 0:
+            start = 1 + len(new[:offset].encode("utf-16-le")) // 2
+            requests.append({"updateTextStyle": {"range": {"startIndex": start, "endIndex": start + len(link)},
+                                                 "textStyle": {"link": {"url": link}}, "fields": "link"}})
     response = session.post(url + ":batchUpdate", timeout=10, allow_redirects=False, json={
         "writeControl": {"requiredRevisionId": doc["revisionId"]},
-        "requests": [{"deleteContentRange": {"range": {"startIndex": 1, "endIndex": content[-1]["endIndex"] - 1}}},
-                     {"insertText": {"location": {"index": 1}, "text": new}}],
+        "requests": requests,
     })
     response.raise_for_status()
     return "updated"
@@ -314,10 +394,14 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--date", type=date.fromisoformat, required=True)
     cli.add_argument("--commit", action="store_true")
+    cli.add_argument("--enrich-from", type=Path, help="Read frozen evidence for a previously published close")
     args = cli.parse_args()
     path = (SYNC_ROOT / "close-analysis.sqlite3").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(path, uri=True)) as db:
         data = latest(db, args.date.isoformat())
     if data is None:
         raise SystemExit("No saved analysis packet")
+    if args.enrich_from:
+        with closing(sqlite3.connect(args.enrich_from.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            data = enrich_saved_close(db, data)
     print(publish(data, commit=args.commit))

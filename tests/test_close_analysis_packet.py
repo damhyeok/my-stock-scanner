@@ -7,13 +7,38 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
-from close_analysis_packet import CLOSE_CRON, KST, MARKER, SESSION, TITLE, packet, render, store, sync
+from close_analysis_packet import (CLOSE_CRON, KST, MARKER, SESSION, TITLE, enrich_saved_close,
+                                   packet, render, store, sync, verified_turnover)
 
 DAY = "20261211"
 NOW = datetime(2026, 12, 11, 16, 35, tzinfo=KST)
 
 
 class ClosePacketTests(unittest.TestCase):
+    def test_threshold_uses_unrounded_krw_and_missing_is_not_zero(self):
+        self.assertIsNone(verified_turnover(None))
+        self.assertIsNone(verified_turnover(0))
+        self.assertIs(verified_turnover(149_999_999_999)["정규장 1,500억원 충족"], False)
+        self.assertIs(verified_turnover(150_000_000_000)["정규장 1,500억원 충족"], True)
+
+    def test_frozen_individual_turnover_does_not_certify_the_rank(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE krx_close_pending(trade_date,payload)")
+            db.execute("INSERT INTO krx_close_pending VALUES(?,?)", (DAY, json.dumps(
+                {"snapshots": {"000001": {"trading_value": 160_000_000_000}, "000002": None}})))
+            data = packet(db, DAY, None, NOW)
+            data["stocks"] = [{"ticker": t, "turnover": None, "name": "test", "sector": "test"}
+                              for t in ("000001", "000002")]
+            revised = enrich_saved_close(db, data)
+        self.assertIs(data["stocks"][0]["turnover"], None)
+        self.assertIs(revised["rank_complete"], False)
+        self.assertIs(revised["stocks"][0]["turnover"]["정규장 1,500억원 충족"], True)
+        self.assertIs(revised["stocks"][1]["turnover"], None)
+        text = render(revised)
+        self.assertIn("확정 Top60 아님", text)
+        self.assertIn("자동 수집 아님", text)
+        self.assertIn("전체 이벤트가 없다는 뜻은 아님", text)
+
     def test_packet_handles_real_flow_and_news_rows_on_python38(self):
         with sqlite3.connect(":memory:") as db:
             db.executescript("""
