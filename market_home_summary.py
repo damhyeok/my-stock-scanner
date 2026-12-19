@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 KST = timezone(timedelta(hours=9))
@@ -37,6 +38,14 @@ def _text(value, limit):
 
 def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
+
+
+def _kst_stamp(value):
+    try:
+        result = datetime.fromisoformat(value)
+        return result if result.utcoffset() == timedelta(hours=9) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _matching_row(path, sql, parameters):
@@ -123,7 +132,70 @@ def upcoming_events(source_cache, now):
     return [items[k] for k in sorted(items)[:3]]
 
 
-def project_summary(packet, journal, gpt, day, slot):
+def _verified_nq(data, packet):
+    if (data.get("instrument") != "NQ" or data.get("comparison") != "prior_settlement"
+            or data.get("date") != packet.get("date") or data.get("slot") != packet.get("slot")):
+        return None
+    url = urlparse(_text(data.get("source_url"), 400))
+    if url.scheme != "https" or url.hostname not in {"www.cmegroup.com", "cmegroup.com", "apiportal.koreainvestment.com"}:
+        return None
+    as_of, read_at, cutoff = map(_kst_stamp, (data.get("quote_at_kst"), data.get("observed_at_kst"), packet.get("captured_at_kst")))
+    value = data.get("change_pct")
+    contract = _text(data.get("contract"), 24)
+    if (not all((as_of, read_at, cutoff)) or not as_of <= read_at <= cutoff
+            or read_at.date() != cutoff.date() or cutoff - as_of > timedelta(minutes=60)
+            or not _number(value) or not contract):
+        return None
+    return {"contract": contract, "change_pct": value, "quote": as_of.strftime("%m/%d %H:%M"),
+            "observed": read_at.strftime("%m/%d %H:%M")}
+
+
+def _metric(feature, key):
+    val = feature.get(key) or {}
+    return val.get("value") if isinstance(val, dict) and val.get("available") else None
+
+
+def quantified_basis(packet, journal, market_feature, nq):
+    """Keep units, instruments and observation windows explicit."""
+    lines = []
+    indices = journal.get("index") or {}
+    moves = [(name, (indices.get(code) or {}).get("late_pct"))
+             for code, name in (("0001", "코스피"), ("1001", "코스닥"))]
+    moves = [(name, pct) for name, pct in moves if _number(pct)]
+    if moves:
+        headline = " · ".join(f"{name} {pct:+.2f}%" for name, pct in moves)
+        change = ("두 지수가 함께 밀려 장 후반 강세가 넓게 확인되진 않았어요."
+                  if len(moves) == 2 and all(pct < 0 for _, pct in moves) else
+                  "두 지수가 함께 올라 장 후반 흐름은 우호적이었어요."
+                  if len(moves) == 2 and all(pct > 0 for _, pct in moves) else
+                  "확인된 지수 움직임만으로 시장 전반의 강세를 단정하긴 어려워요.")
+        lines.append(f"국내 지수(14:50→15:20 KST): {headline}. {change}")
+    feature_at = _kst_stamp(market_feature.get("as_of"))
+    cutoff = _kst_stamp(packet.get("captured_at_kst"))
+    price, vwap, short = (market_feature.get("last_close"), _metric(market_feature, "session_vwap"),
+                          _metric(market_feature, "short_return"))
+    if (feature_at and cutoff and feature_at.date() == cutoff.date() and feature_at <= cutoff
+            and all(_number(v) for v in (price, vwap, short))):
+        short_data = market_feature.get("short_return") or {}
+        bars = (short_data.get("components") or {}).get("bars")
+        bars_text = f"최근 {int(bars)}개 분봉 구간" if _number(bars) and bars > 0 else "최근 분봉 구간"
+        comparison = "보다 높았어요." if price > vwap else "보다 낮았어요." if price < vwap else "와 같았어요."
+        note = ("마감 직전 반등은 확인되지만, 앞서 밀린 구간과는 별개예요." if moves and short > 0 and all(pct < 0 for _, pct in moves)
+                else "당일 평균가격과 단기 움직임을 비교한 보조 신호예요.")
+        lines.append(f"코스피({feature_at:%H:%M} KST): {price:,.2f}p, 당일 거래량 가중 평균 {vwap:,.2f}p{comparison} "
+                     f"{bars_text} {short * 100:+.2f}%. {note}")
+    if nq:
+        pct = nq["change_pct"]
+        direction = "우호적인 신호지만" if pct > 0 else "부담이 되는 신호지만" if pct < 0 else "뚜렷한 방향은 없고"
+        lines.append(f"미국 나스닥100 선물 NQ({nq['contract']}, {nq['quote']} KST): 전일 정산가 대비 {pct:+.2f}%. "
+                     f"해외 기술주에 {direction} 국내 종목 진입을 단독으로 결정하진 않아요.")
+    if packet.get("slot") == "16:00" and not packet.get("rank_complete"):
+        lines = (lines[:1] + lines[-1:] if nq and len(lines) > 2 else lines[:2]) + [
+            "16:00 정규장 회차: 거래대금 TOP60 검증이 미완료라 개별 종목 베팅 판단과 매수 가격은 보류했어요."]
+    return lines[:3]
+
+
+def project_summary(packet, journal, gpt, day, slot, market_feature=None, external=None):
     date = day.isoformat()
     if packet.get("date") != date or packet.get("slot") != slot:
         return {"date": date, "slot": slot, "available": False}
@@ -173,6 +245,7 @@ def project_summary(packet, journal, gpt, day, slot):
     decision = "보류" if blocked or (close and not verified) else gate if close else "장중 관찰"
     if gpt and close and not blocked and verified:
         decision = gpt["decision"]
+    nq = _verified_nq(external or {}, packet)
     return {
         "date": date, "slot": slot, "available": True, "captured": captured,
         "decision": decision, "market_decision": market_decision,
@@ -180,18 +253,25 @@ def project_summary(packet, journal, gpt, day, slot):
         "reasons": reasons[:3], "cautions": (warnings + cautions)[:3],
         "observations": picks[:3], "events": _event_items(packet, date, slot),
         "source": "GPT 검토 요약" if gpt else "서버 자동 판정 요약",
-        "gpt": gpt,
+        "gpt": gpt, "nq": nq,
+        "basis": quantified_basis(packet, journal, market_feature or {}, nq),
     }
 
 
-def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/ubuntu/scanner-docs-sync")):
+def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/ubuntu/scanner-docs-sync"),
+                 market_db=Path("/home/ubuntu/my-stock-scanner/stock_data.db")):
     date = day.isoformat()
     packet = _matching_row(sync_root / "close-analysis.sqlite3",
                           "SELECT payload FROM private_analysis_slots WHERE trade_date=? AND slot=?", (date, slot))
     journal = _matching_row(state_root / "scanner-automatic-journal/decisions.sqlite3",
                            "SELECT snapshot FROM decisions WHERE day=?", (date,)) if slot == "16:00" else {}
     gpt = _gpt_report(sync_root / "public-market-summaries" / f"{date}-{slot.replace(':', '')}.json", date, slot)
-    summary = project_summary(packet, journal, gpt, day, slot)
+    market_record = _matching_row(market_db,
+        "SELECT derived_evidence_json FROM market_betting_runs WHERE target_trade_date=? AND evaluated_at_kst=? LIMIT 1",
+        (date, (packet.get("market") or {}).get("evaluated_at_kst")))
+    feature = (market_record.get("bundle") or {}).get("market_features") or {}
+    external = _read_json(sync_root / "market-external-context" / f"{date}-{slot.replace(':', '')}.json", 8_192)
+    summary = project_summary(packet, journal, gpt, day, slot, feature, external)
     now = datetime.now(KST)
     if 0 <= (now.date() - day).days <= 3:
         summary["upcoming_events"] = upcoming_events(
