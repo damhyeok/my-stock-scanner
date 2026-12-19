@@ -1,8 +1,6 @@
 import os
-import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 from crawler import StockCrawler
 from etf_sector_flow import EtfSectorCollector
@@ -16,8 +14,6 @@ from close_bet_scanner import CloseBetScanner
 from close_bet_model3_scanner import CloseBetModel3Scanner
 from close_bet_staged.rule_model_runner import run as run_close_bet_rule_model
 from intraday_relative_strength import IntradayRelativeStrengthScanner
-from bottom_detector import BottomDetector
-from model_1_scanner import save_model_scan_history
 from model_data_collector import ModelDataCollector
 from model_features import ModelFeatureBuilder
 from model_regime import MarketRegimeBuilder
@@ -37,93 +33,22 @@ def report_market_strength_error(error):
 
 
 def run_bottom_model():
+    # Preserve shared daily inputs, but no longer generate the retired tab's records.
     universe_type = "market_cap_10000eok_plus"
-    status_path = Path("reports") / "bottom_model_status.json"
-    status_path.parent.mkdir(exist_ok=True)
-    print("\n[Bottom Model] Collecting 180-day data for stocks over 1T KRW market cap.")
-    status = {
-        "status": "started",
-        "universe_type": universe_type,
-        "lookback_days": 180,
-        "started_at_kst": datetime.now(timezone(timedelta(hours=9))).isoformat(timespec="seconds"),
-    }
-    init_model_tables("stock_data.db")
-    signal_date = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d")
-    market_regime = None
-    rule_signal_count = 0
-    try:
-        collector = ModelDataCollector(db_path="stock_data.db")
-        summary = collector.collect_market_cap_threshold_ohlcv(
-            min_market_cap=1_000_000_000_000,
-            universe_type=universe_type,
-            lookback_days=180,
-        )
-        status["collection"] = {
-            "universe_count": summary["universe_count"],
-            "ohlcv_rows": summary["ohlcv_rows"],
-            "full_refresh_count": summary["full_refresh_count"],
-            "incremental_count": summary["incremental_count"],
-            "failure_count": len(summary["failures"]),
-        }
-        print(
-            "[Bottom Model] Collected: "
-            f"universe={summary['universe_count']}, "
-            f"ohlcv_rows={summary['ohlcv_rows']}, "
-            f"full={summary['full_refresh_count']}, "
-            f"incremental={summary['incremental_count']}, "
-            f"failures={len(summary['failures'])}"
-        )
-        ModelFeatureBuilder(db_path="stock_data.db").run(universe_type)
-        MarketRegimeBuilder(db_path="stock_data.db").run(universe_type)
-        signals = BottomDetector(db_path="stock_data.db").run(universe_type=universe_type, min_score=40)
-        rule_signal_count = save_model_scan_history("stock_data.db", universe_type=universe_type)
-        print(f"[Rule Bottom Models] Saved {rule_signal_count} date-fixed signals.")
-        with sqlite3.connect("stock_data.db") as conn:
-            latest = conn.execute(
-                "SELECT MAX(date) FROM model_feature_daily WHERE universe_type=?",
-                (universe_type,),
-            ).fetchone()[0]
-            if latest:
-                signal_date = str(latest)
-            regime_row = conn.execute(
-                "SELECT regime FROM model_market_regimes WHERE date=? AND universe_type=?",
-                (signal_date, universe_type),
-            ).fetchone()
-            market_regime = regime_row[0] if regime_row else None
-        status["status"] = "success"
-        status["signal_count"] = 0 if signals is None else len(signals)
-        status["rule_signal_count"] = rule_signal_count
-        status["signal_date"] = signal_date
-        status["market_regime"] = market_regime
-        print("[Bottom Model] Done.")
-    except Exception as error:
-        status["status"] = "failure"
-        status["error"] = str(error)
-        print(f"[Bottom Model Error] {error}")
-        raise
-    finally:
-        finished_at = datetime.now(timezone(timedelta(hours=9)))
-        status["finished_at_kst"] = finished_at.isoformat(timespec="seconds")
-        status_path.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
-        with sqlite3.connect("stock_data.db") as conn:
-            conn.execute(
-                """INSERT OR REPLACE INTO model_bottom_scan_runs
-                (signal_date, universe_type, status, universe_count,
-                 bottom_signal_count, rule_signal_count, market_regime,
-                 error_message, completed_at_kst)
-                VALUES (?,?,?,?,?,?,?,?,?)""",
-                (
-                    signal_date,
-                    universe_type,
-                    status["status"],
-                    int(status.get("collection", {}).get("universe_count", 0)),
-                    int(status.get("signal_count", 0)),
-                    int(rule_signal_count),
-                    market_regime,
-                    status.get("error"),
-                    finished_at.strftime("%Y-%m-%d %H:%M:%S"),
-                ),
-            )
+    db_path = "stock_data.db"
+    init_model_tables(db_path)
+    summary = ModelDataCollector(db_path=db_path).collect_market_cap_threshold_ohlcv(
+        min_market_cap=1_000_000_000_000,
+        universe_type=universe_type,
+        lookback_days=180,
+    )
+    print(
+        "[Model Inputs] Collected: "
+        f"universe={summary['universe_count']}, ohlcv_rows={summary['ohlcv_rows']}, "
+        f"failures={len(summary['failures'])}; bottom candidate signals and run records disabled."
+    )
+    ModelFeatureBuilder(db_path=db_path).run(universe_type)
+    MarketRegimeBuilder(db_path=db_path).run(universe_type)
 
 
 def main():
@@ -144,7 +69,7 @@ def main():
 
     if run_mode == "bottom_model":
         run_bottom_model()
-        print("\n=== Bottom candidate model completed. ===")
+        print("\n=== Shared daily model inputs refreshed. ===")
         return
 
     use_latest_regular_data = False

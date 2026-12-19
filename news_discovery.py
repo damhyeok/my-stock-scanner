@@ -215,29 +215,18 @@ def collect_discovery(db_path, date, session, observed_at=None, fetch=fetch_feed
                                     item['link'], item['source'], item['published_at'], observed_at))
         with conn:
             conn.executemany('INSERT OR IGNORE INTO news_discovery_articles VALUES (?,?,?,?,?,?,?,?,?)', matched)
-            # Include the prior trading day's post-close issues across weekends.
-            previous = conn.execute("SELECT MAX(date) FROM daily_stocks WHERE date<?", (date,)).fetchone()[0]
-            window = datetime.strptime(previous, '%Y%m%d').strftime('%Y-%m-%d')+' 15:30:00' if previous else observed_at[:10]+' 00:00:00'
-            conn.row_factory = sqlite3.Row
-            articles = [dict(r) for r in conn.execute('SELECT * FROM news_discovery_articles WHERE published_at>=? AND first_seen<=? ORDER BY published_at DESC LIMIT 2000', (window,observed_at))]
-            events = build_candidates(articles, observed_at)
-            for i, event in enumerate(events):
-                payload = json.dumps(event,ensure_ascii=False,sort_keys=True)
-                vid = hashlib.sha256(payload.encode()).hexdigest()
-                conn.execute('INSERT OR IGNORE INTO news_discovery_versions VALUES (?,?)', (vid,payload))
-                conn.execute('INSERT INTO news_discovery_snapshots VALUES (?,?,?,?)', (date,session,i,vid))
+            # The GPT export builds candidates directly from these articles.
+            # Do not materialize new News 2 display versions or snapshots.
             conn.execute('INSERT INTO news_discovery_runs VALUES (?,?,?,?,?,?,?)',
                          (date,session,observed_at,feeds,failed,len(stocks),len({r[0] for r in matched})))
             prune_discovery(conn)
-        return {'status':'partial' if failed else 'success', 'events':len(events), 'matched':len({r[0] for r in matched}), 'failed':failed}
+        return {'status':'partial' if failed else 'success', 'matched':len({r[0] for r in matched}), 'failed':failed}
 
 
 def prune_discovery(conn):
     if not exists(conn, 'news_discovery_runs'):
         return
-    conn.execute('DELETE FROM news_discovery_snapshots WHERE date NOT IN (SELECT DISTINCT date FROM news_discovery_runs ORDER BY date DESC LIMIT 90)')
-    conn.execute('DELETE FROM news_discovery_runs WHERE date NOT IN (SELECT DISTINCT date FROM news_discovery_runs ORDER BY date DESC LIMIT 90)')
-    conn.execute('DELETE FROM news_discovery_versions WHERE version_id NOT IN (SELECT version_id FROM news_discovery_snapshots)')
+    # Leave historical display snapshots, versions, and run references intact.
     # Article pool has a hard rolling time bound, including partially matched feeds.
     latest = conn.execute('SELECT MAX(observed_at) FROM news_discovery_runs').fetchone()[0]
     if latest:

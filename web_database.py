@@ -11,12 +11,10 @@ from pathlib import Path
 import pandas as pd
 
 from analyzer import StockAnalyzer
-from bottom_candidate_display import build_bottom_candidate_display
 from dashboard_session_display import build_dashboard_sessions
 from market_betting_display import compact_market_betting_runs
 from news_display import build_stock_news_display
 from news_issues import build_issue_display
-from news_discovery import build_discovery_display
 from sector_trend_window import build_sector_trend_summary
 from sector_overrides import NAME_SECTOR_OVERRIDES, SECTOR_LABEL_ALIASES, override_frame_sectors
 from stock_catalog_display import build_stock_catalog_display
@@ -226,12 +224,10 @@ def build_web_database(source="stock_data.db", target="web_data.db"):
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_web_stock_analysis_order "
                 "ON web_stock_analysis_scores(display_order)"
             )
-            build_bottom_candidate_display(conn)
             build_stock_catalog_display(conn)
             compact_market_betting_runs(conn)
             build_stock_news_display(conn)
             build_issue_display(conn)
-            build_discovery_display(conn)
             build_dashboard_sessions(conn)
             # Carry bounded derived history forward even after Oracle's raw
             # minutes expire. Do not copy old raw data or overwrite fresh rows.
