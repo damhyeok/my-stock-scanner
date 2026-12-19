@@ -15,6 +15,7 @@ from dataclasses import asdict
 from dotenv import load_dotenv
 
 from market_betting_engine.positions import list_positions
+from market_home_summary import load_summary, summary_request
 from watchlist import WatchlistManager, read_watchlist_performance
 
 
@@ -260,7 +261,8 @@ class TriggerHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         body = b""
-        if self.path not in (
+        home_query = summary_request(self.path)
+        if not home_query and self.path not in (
             "/status", "/positions", "/verification-readiness", "/web-data", "/watchlist", "/krx-evening",
             "/krx-close-investors"
         ):
@@ -269,7 +271,9 @@ class TriggerHandler(BaseHTTPRequestHandler):
         if not is_authorized(self, body):
             self.send_json(401, {"error": "unauthorized"})
             return
-        if self.path == "/krx-close-investors":
+        if home_query:
+            self.send_json(200, load_summary(*home_query))
+        elif self.path == "/krx-close-investors":
             try:
                 path = Path("/var/lib/scanner-close-investors/recent.json")
                 with path.open("r", encoding="utf-8") as source:
