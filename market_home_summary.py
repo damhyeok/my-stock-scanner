@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+from briefing_leaders import group_leaders, read_regular_observations
 
 
 KST = timezone(timedelta(hours=9))
@@ -272,8 +273,27 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
     feature = (market_record.get("bundle") or {}).get("market_features") or {}
     external = _read_json(sync_root / "market-external-context" / f"{date}-{slot.replace(':', '')}.json", 8_192)
     summary = project_summary(packet, journal, gpt, day, slot, feature, external)
+    if slot == "16:00" and summary.get("available"):
+        rows, current_rank = read_regular_observations(market_db, day.strftime("%Y%m%d"))
+        verified = current_rank and packet.get("rank_complete") is True
+        allowed = summary["decision"] in {"검토 가능", "선별 검토"}
+        late = {s["ticker"]: s.get("late") for s in packet.get("stocks", [])
+                if isinstance(s, dict) and s.get("ticker")}
+        summary["regular_leaders"] = {"count": len(rows), "verified": verified,
+                                      "sectors": group_leaders(rows, verified=verified, allowed=allowed, late_by_ticker=late)}
+        if verified and allowed:
+            summary["eligible_evening"] = [r["ticker"] for r in rows if r.get("ticker") and
+                                           isinstance(late.get(r["ticker"]), dict) and
+                                           _night_eligible(late[r["ticker"]])]
     now = datetime.now(KST)
     if 0 <= (now.date() - day).days <= 3:
         summary["upcoming_events"] = upcoming_events(
             _read_json(state_root / "scanner-event-calendar/snapshot.json", 250_000), now)
     return summary
+
+
+def _night_eligible(late):
+    rs, clv = late.get("relative_strength_pp"), late.get("close_location_pct")
+    return (_number(rs) and rs > 0 and _number(clv) and clv >= 65
+            and late.get("support_status") in {"held", "reclaimed"}
+            and "close_mismatch" not in (late.get("flags") or []))
