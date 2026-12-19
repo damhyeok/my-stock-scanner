@@ -261,14 +261,25 @@ class TriggerHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         body = b""
         if self.path not in (
-            "/status", "/positions", "/verification-readiness", "/web-data", "/watchlist", "/krx-evening"
+            "/status", "/positions", "/verification-readiness", "/web-data", "/watchlist", "/krx-evening",
+            "/krx-close-investors"
         ):
             self.send_json(404, {"error": "not_found"})
             return
         if not is_authorized(self, body):
             self.send_json(401, {"error": "unauthorized"})
             return
-        if self.path == "/krx-evening":
+        if self.path == "/krx-close-investors":
+            try:
+                path = Path("/var/lib/scanner-close-investors/recent.json")
+                with path.open("r", encoding="utf-8") as source:
+                    history = json.loads(source.read(1_500_000))["days"]
+                self.send_json(200, {"days": history[-30:]})
+            except FileNotFoundError:
+                self.send_json(200, {"days": []})
+            except (OSError, ValueError, KeyError, TypeError):
+                self.send_json(503, {"error": "close_investor_snapshot_unavailable"})
+        elif self.path == "/krx-evening":
             path = Path("/var/lib/scanner-krx-evening/recent.json")
             try:
                 with path.open("r", encoding="utf-8") as source:
