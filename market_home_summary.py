@@ -247,6 +247,18 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
     if gpt and close and not blocked and verified:
         decision = gpt["decision"]
     nq = _verified_nq(external or {}, packet)
+    basis_lines = quantified_basis(packet, journal, market_feature or {}, nq)
+    logged = journal.get("criteria_record") or {}
+    risk = next((e for e in logged.get("event_risk", []) if e.get("risk")), None)
+    if risk:
+        event_at = _kst_stamp(risk.get("at"))
+        if event_at:
+            line = f"시가 전 이벤트({event_at:%m/%d %H:%M} KST): {_text(risk.get('title'), 95)}. 방향 신호는 아니지만 시가 변동 위험을 높일 수 있어요."
+            keep = 2
+            if close and not verified and len(basis_lines) > 1:
+                basis_lines = [basis_lines[0], basis_lines[-1], line]
+            else:
+                basis_lines = basis_lines[:keep] + [line]
     return {
         "date": date, "slot": slot, "available": True, "captured": captured,
         "decision": decision, "market_decision": market_decision,
@@ -255,7 +267,7 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
         "observations": picks[:3], "events": _event_items(packet, date, slot),
         "source": "GPT 검토 요약" if gpt else "서버 자동 판정 요약",
         "gpt": gpt, "nq": nq,
-        "basis": quantified_basis(packet, journal, market_feature or {}, nq),
+        "basis": basis_lines,
     }
 
 
