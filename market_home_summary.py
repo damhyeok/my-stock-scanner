@@ -196,6 +196,96 @@ def quantified_basis(packet, journal, market_feature, nq):
     return lines[:3]
 
 
+def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
+    """Explain the recorded inputs; this display does not score or change either verdict."""
+    if record.get("version") != "close-criteria-v1":
+        return [], []
+    raw = {r.get("id"): r.get("value") for r in record.get("criteria", []) if isinstance(r, dict)}
+    names = {"0001": "코스피", "1001": "코스닥"}
+    details, pro, con = [], [], []
+
+    def put(label, fact, meaning="", *, side=None):
+        line = f"{label} — {fact}" + (f" → {meaning}" if meaning else "")
+        details.append(line)
+        if side:
+            side.append(line)
+
+    nq_value = nq if raw.get(1) else None
+    if nq_value:
+        pct = nq_value['change_pct']
+        put("1. 해외 환경", f"NQ {pct:+.2f}% ({nq_value['quote']} KST, 전일 정산가 대비)",
+            "해외 기술주 참고 신호. 국내 시가 방향을 정하진 않아요.", side=pro if pct > 0 else con if pct < 0 else None)
+    else:
+        put("1. 해외 환경", "검증된 NQ 미확인 · 방향 판단에서 제외")
+
+    def by_index(key, convert):
+        data = raw.get(key) or {}
+        return [(name, value) for code, name in names.items()
+                if (value := convert(data.get(code) or {})) is not None]
+
+    domestic = by_index(2, lambda r: (r['late_pct'], r['clv_pct'])
+                        if _number(r.get('late_pct')) and _number(r.get('clv_pct')) else None)
+    if domestic:
+        display = " · ".join(f"{name} {m:+.2f}%, 마감 위치 {c:.1f}%" for name, (m,c) in domestic)
+        agree_up = len(domestic) == 2 and all(m > 0 and c >= 65 for _, (m,c) in domestic)
+        agree_down = len(domestic) == 2 and all(m < 0 and c <= 35 for _, (m,c) in domestic)
+        high = [(name,m,c) for name,(m,c) in domestic if c >= 65]
+        bounces = [(name,m,c) for name,(m,c) in domestic if m > 0 and c <= 50]
+        put("2. 국내 지수", f"14:50~15:20 {display}",
+            "두 시장 모두 장 후반 상승·상단 마감." if agree_up else
+            "두 시장 모두 장 후반 하락·하단 마감." if agree_down else
+            "마감 위치와 장 후반 움직임이 같은 방향인지 확인이 필요해요.",
+            side=pro if agree_up else con)
+        if not agree_up and high:
+            name,m,c = max(high, key=lambda x:x[2])
+            pro.insert(0, f"2. {name} 마감 위치 {c:.1f}% → 당일 범위 상단에서 마감. 장 후반은 {m:+.2f}%였어요.")
+        if not agree_down and bounces:
+            name,m,c = max(bounces, key=lambda x:x[1])
+            con.insert(0, f"2. {name} 14:50~15:20 {m:+.2f}% → 반등했지만 당일 범위의 {c:.1f}%에서 마감해 강세 지속은 미확인.")
+    else:
+        put("2. 국내 지수", "장 후반 수익률·당일 범위 내 마감 위치 미확인")
+
+    sectors = [s for s in (raw.get(3) or []) if isinstance(s, dict) and s.get('name') and
+               all(_number(s.get(k)) for k in ('median_pct','rising','total'))]
+    if sectors:
+        s = sectors[0]
+        put("3. 주도 섹터", f"{_text(s['name'],35)} 중앙값 {s['median_pct']:+.2f}%, 상승 {s['rising']}/{s['total']}종목",
+            "검증한 표본에서 상승이 여러 종목으로 퍼졌어요.", side=pro)
+    else:
+        put("3. 주도 섹터", "검증 기준을 충족한 주도 섹터 미확인")
+
+    recent = by_index(4, lambda r: r.get('change_pct') if _number(r.get('change_pct')) else None)
+    put("4. 최근 5거래일", " · ".join(f"{n} {p:+.2f}%" for n,p in recent) or "미확인",
+        "최근 방향의 참고치이며 오늘 지수와 별개 신호로 중복 계산하지 않아요." if recent else "",
+        side=(pro if all(p > 0 for _,p in recent) else con if all(p < 0 for _,p in recent) else None)
+        if len(recent) == 2 else None)
+    boxes = by_index(5, lambda r: r if all(_number(r.get(k)) for k in ('low','high','position')) else None)
+    put("5. 최근 20거래일 박스권", " · ".join(
+        f"{n} {r['low']:,.2f}~{r['high']:,.2f}p 중 위치 {r['position']:.1f}%" for n,r in boxes) or "미확인",
+        "범위 안 위치로, 그 자체가 돌파나 반등 신호는 아니에요." if boxes else "")
+
+    flow = by_index(6, lambda r: r if any(r.get(k) in ('순매수','순매도','0')
+                    for k in ('foreign','institution','individual')) else None)
+    stances = {"순매수", "순매도", "0"}
+    def flow_line(name, item):
+        observed = _kst_stamp(item.get('flow_observed_at_kst'))
+        values = "·".join(f"{label} {item.get(k) if item.get(k) in stances else '미확인'}"
+                         for k,label in (("foreign","외인"),("institution","기관"),("individual","개인")))
+        return f"{name} {values}" + (f" ({observed:%H:%M} KST)" if observed else "")
+    put("6. 투자자 수급", " / ".join(flow_line(n,r) for n,r in flow) or "미확인",
+        "금액과 강도는 확인하지 않은 보조 정보예요." if flow else "")
+
+    top = [{"tag": "찬성 근거", "text": pro[0] if pro else "확인된 우호 신호가 부족해요."},
+           {"tag": "반대·주의 근거", "text": con[0] if con else "확인된 뚜렷한 반대 신호가 없어요. 미확인은 찬성으로 보지 않아요."}]
+    if quality_blocked:
+        top.append({"tag": "보류 조건", "text": "시장 자료가 없거나 품질 차단 상태라 방향·진입 판단에 제한이 있어요."})
+    elif not rank_verified:
+        top.append({"tag": "보류 조건", "text": "정규장 거래대금 TOP60 순위 미확정 → 강세를 관찰해도 진입 후보는 확정하지 않아요."})
+    elif not pro or not con:
+        top.append({"tag": "해석 한계", "text": "이 신호는 다음 시가의 방향이나 실제 체결 수익률을 보장하지 않아요."})
+    return top, details
+
+
 def project_summary(packet, journal, gpt, day, slot, market_feature=None, external=None):
     date = day.isoformat()
     if packet.get("date") != date or packet.get("slot") != slot:
@@ -249,6 +339,11 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
     nq = _verified_nq(external or {}, packet)
     basis_lines = quantified_basis(packet, journal, market_feature or {}, nq)
     logged = journal.get("criteria_record") or {}
+    briefing, criteria = briefing_evidence(logged, rank_verified=verified, nq=nq,
+                                          quality_blocked=not market or bool(market.get("quality_blocking")))
+    outlook = journal.get("market_index_outlook") or {}
+    forecasts = {code: direction for code in ("0001", "1001")
+                 if (direction := (outlook.get(code) or {}).get("direction")) in {"유보", "상승 예상", "하락 예상"}}
     risk = next((e for e in logged.get("event_risk", []) if e.get("risk")), None)
     if risk:
         event_at = _kst_stamp(risk.get("at"))
@@ -268,6 +363,7 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
         "source": "GPT 검토 요약" if gpt else "서버 자동 판정 요약",
         "gpt": gpt, "nq": nq,
         "basis": basis_lines,
+        "briefing_evidence": briefing, "criteria_lines": criteria, "index_outlook": forecasts,
     }
 
 
@@ -297,6 +393,10 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
             summary["eligible_evening"] = [r["ticker"] for r in rows if r.get("ticker") and
                                            isinstance(late.get(r["ticker"]), dict) and
                                            _night_eligible(late[r["ticker"]])]
+            summary["evening_regular_evidence"] = {
+                ticker: {key: late[ticker][key] for key in ("relative_strength_pp", "close_location_pct", "support_status")}
+                for ticker in summary["eligible_evening"] if re.fullmatch(r"[A-Z0-9]{6}", ticker)
+            }
     now = datetime.now(KST)
     if 0 <= (now.date() - day).days <= 3:
         summary["upcoming_events"] = upcoming_events(
