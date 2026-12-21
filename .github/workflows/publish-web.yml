@@ -38,8 +38,15 @@ jobs:
           fetch-depth: 1
       - name: Sync and publish
         run: |
-          rsync -a --delete --exclude='.git' "$RUNNER_TEMP/web-export/" web-target/
+          # The web repository owns these dashboard files. The Oracle checkout
+          # can carry older variants or lack them entirely; do not sync/delete them.
+          rsync -a --delete --exclude='/.git' \
+            --exclude='/app.py' --exclude='/market_home_ui.py' \
+            --exclude='/briefing_leaders.py' --exclude='/evening_round_display.py' \
+            --exclude='/dashboard_session_display.py' --exclude='/investor_accumulation.py' \
+            --exclude='/test_*.py' "$RUNNER_TEMP/web-export/" web-target/
           cd web-target
+          python -m unittest test_market_home_ui test_market_home_summary test_briefing_leaders test_evening_round_display
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add --all
