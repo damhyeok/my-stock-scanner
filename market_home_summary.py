@@ -207,16 +207,16 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
     def put(label, fact, meaning="", *, side=None):
         line = f"{label} — {fact}" + (f" → {meaning}" if meaning else "")
         details.append(line)
-        if side:
+        if side is not None:
             side.append(line)
 
     nq_value = nq if raw.get(1) else None
     if nq_value:
         pct = nq_value['change_pct']
-        put("1. 해외 환경", f"NQ {pct:+.2f}% ({nq_value['quote']} KST, 전일 정산가 대비)",
-            "해외 기술주 참고 신호. 국내 시가 방향을 정하진 않아요.", side=pro if pct > 0 else con if pct < 0 else None)
+        put("1. 해외 환경 [참고]", f"같은 회차·1시간 이내 NQ 확인 · 전일 정산가 대비 {pct:+.2f}% ({nq_value['quote']} KST)",
+            "해외 기술주 방향만 참고. 단독 매수 조건은 아니에요.", side=pro if pct > 0 else con if pct < 0 else None)
     else:
-        put("1. 해외 환경", "검증된 NQ 미확인 · 방향 판단에서 제외")
+        put("1. 해외 환경 [미확인]", "기준: 같은 회차·1시간 이내 NQ · 실제: 검증된 NQ 미확인 → 방향 판단에서 제외")
 
     def by_index(key, convert):
         data = raw.get(key) or {}
@@ -226,22 +226,31 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
     domestic = by_index(2, lambda r: (r['late_pct'], r['clv_pct'])
                         if _number(r.get('late_pct')) and _number(r.get('clv_pct')) else None)
     if domestic:
-        display = " · ".join(f"{name} {m:+.2f}%, 마감 위치 {c:.1f}%" for name, (m,c) in domestic)
-        agree_up = len(domestic) == 2 and all(m > 0 and c >= 65 for _, (m,c) in domestic)
-        agree_down = len(domestic) == 2 and all(m < 0 and c <= 35 for _, (m,c) in domestic)
+        def index_result(name, m, c):
+            up = m >= .10 and c >= 65
+            down = m <= -.10 and c <= 35
+            effect = ('상승 쪽 근거' if up else '하락 쪽 근거' if down else '이 조건만으로 방향을 지지하지 않음')
+            verdict = '상승 충족' if up else '하락 충족' if down else '방향 조건 미충족'
+            return f"{name} 14:50~15:20 {m:+.2f}% / 마감 위치 {c:.1f}% [{verdict}] → {effect}"
+
+        display = " · ".join(index_result(name,m,c) for name, (m,c) in domestic)
+        agree_up = len(domestic) == 2 and all(m >= .10 and c >= 65 for _, (m,c) in domestic)
+        agree_down = len(domestic) == 2 and all(m <= -.10 and c <= 35 for _, (m,c) in domestic)
         high = [(name,m,c) for name,(m,c) in domestic if c >= 65]
-        bounces = [(name,m,c) for name,(m,c) in domestic if m > 0 and c <= 50]
-        put("2. 국내 지수", f"14:50~15:20 {display}",
-            "두 시장 모두 장 후반 상승·상단 마감." if agree_up else
-            "두 시장 모두 장 후반 하락·하단 마감." if agree_down else
-            "마감 위치와 장 후반 움직임이 같은 방향인지 확인이 필요해요.",
-            side=pro if agree_up else con)
+        bounces = [(name,m,c) for name,(m,c) in domestic if m >= .10 and c < 65]
+        put("2. 국내 지수", f"기준: 상승 +0.10% 이상·마감 위치 65% 이상 / 하락 -0.10% 이하·35% 이하. 실제: {display}")
+        for name,(m,c) in domestic:
+            if m >= .10 and c >= 65:
+                pro.append(f"상승 기준 +0.10%·마감 위치 65% 이상. {index_result(name,m,c)}")
+            elif m <= -.10 and c <= 35:
+                con.append(f"하락 기준 -0.10%·마감 위치 35% 이하. {index_result(name,m,c)}")
         if not agree_up and high:
             name,m,c = max(high, key=lambda x:x[2])
-            pro.insert(0, f"2. {name} 마감 위치 {c:.1f}% → 당일 범위 상단에서 마감. 장 후반은 {m:+.2f}%였어요.")
+            if m < .10:
+                pro.append(f"{name} 마감 위치 {c:.1f}% ≥ 65% [부분 충족] → 상단 마감은 우호적이지만, 장 후반 {m:+.2f}%는 +0.10% 기준 미달.")
         if not agree_down and bounces:
             name,m,c = max(bounces, key=lambda x:x[1])
-            con.insert(0, f"2. {name} 14:50~15:20 {m:+.2f}% → 반등했지만 당일 범위의 {c:.1f}%에서 마감해 강세 지속은 미확인.")
+            con.append(f"{name} 14:50~15:20 {m:+.2f}% ≥ +0.10%지만 마감 {c:.1f}% < 65% [미충족] → 반등만으로 상승 방향을 지지하기 어려워요.")
     else:
         put("2. 국내 지수", "장 후반 수익률·당일 범위 내 마감 위치 미확인")
 
@@ -249,19 +258,19 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
                all(_number(s.get(k)) for k in ('median_pct','rising','total'))]
     if sectors:
         s = sectors[0]
-        put("3. 주도 섹터", f"{_text(s['name'],35)} 중앙값 {s['median_pct']:+.2f}%, 상승 {s['rising']}/{s['total']}종목",
-            "검증한 표본에서 상승이 여러 종목으로 퍼졌어요.", side=pro)
+        put("3. 주도 섹터 [충족]", f"검증 표본 2종목 이상·과반 상승·중앙값 양수. {_text(s['name'],35)} {s['total']}개 중 {s['rising']}개 상승, 중앙값 {s['median_pct']:+.2f}%",
+            "상승이 표본 내 여러 종목에 퍼졌어요.", side=pro)
     else:
-        put("3. 주도 섹터", "검증 기준을 충족한 주도 섹터 미확인")
+        put("3. 주도 섹터 [미확인]", "기준: 검증 표본 2종목 이상·과반 상승·중앙값 양수 → 주도 섹터 근거로 쓰지 않아요.")
 
     recent = by_index(4, lambda r: r.get('change_pct') if _number(r.get('change_pct')) else None)
-    put("4. 최근 5거래일", " · ".join(f"{n} {p:+.2f}%" for n,p in recent) or "미확인",
+    put("4. 최근 5거래일 [참고]", "5거래일 전 종가 대비 " + (" · ".join(f"{n} {p:+.2f}%" for n,p in recent) or "미확인"),
         "최근 방향의 참고치이며 오늘 지수와 별개 신호로 중복 계산하지 않아요." if recent else "",
         side=(pro if all(p > 0 for _,p in recent) else con if all(p < 0 for _,p in recent) else None)
         if len(recent) == 2 else None)
     boxes = by_index(5, lambda r: r if all(_number(r.get(k)) for k in ('low','high','position')) else None)
-    put("5. 최근 20거래일 박스권", " · ".join(
-        f"{n} {r['low']:,.2f}~{r['high']:,.2f}p 중 위치 {r['position']:.1f}%" for n,r in boxes) or "미확인",
+    put("5. 최근 20거래일 박스권 [참고]", "직전 20일 고저 범위 · " + (" · ".join(
+        f"{n} {r['low']:,.2f}~{r['high']:,.2f}p 중 위치 {r['position']:.1f}%" for n,r in boxes) or "미확인"),
         "범위 안 위치로, 그 자체가 돌파나 반등 신호는 아니에요." if boxes else "")
 
     flow = by_index(6, lambda r: r if any(r.get(k) in ('순매수','순매도','0')
@@ -272,7 +281,7 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
         values = "·".join(f"{label} {item.get(k) if item.get(k) in stances else '미확인'}"
                          for k,label in (("foreign","외인"),("institution","기관"),("individual","개인")))
         return f"{name} {values}" + (f" ({observed:%H:%M} KST)" if observed else "")
-    put("6. 투자자 수급", " / ".join(flow_line(n,r) for n,r in flow) or "미확인",
+    put("6. 투자자 수급 [참고]", "순매수·순매도 방향 비교 · " + (" / ".join(flow_line(n,r) for n,r in flow) or "미확인"),
         "금액과 강도는 확인하지 않은 보조 정보예요." if flow else "")
 
     top = [{"tag": "찬성 근거", "text": pro[0] if pro else "확인된 우호 신호가 부족해요."},
@@ -280,7 +289,7 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
     if quality_blocked:
         top.append({"tag": "보류 조건", "text": "시장 자료가 없거나 품질 차단 상태라 방향·진입 판단에 제한이 있어요."})
     elif not rank_verified:
-        top.append({"tag": "보류 조건", "text": "정규장 거래대금 TOP60 순위 미확정 → 강세를 관찰해도 진입 후보는 확정하지 않아요."})
+        top.append({"tag": "보류 조건", "text": "정규장 거래대금 상위 60개 전체 순위(TOP60)를 검증하지 못했어요. 개별 강세는 볼 수 있지만 매수 검토 후보로는 확정하지 않아요."})
     elif not pro or not con:
         top.append({"tag": "해석 한계", "text": "이 신호는 다음 시가의 방향이나 실제 체결 수익률을 보장하지 않아요."})
     return top, details
@@ -367,6 +376,46 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
     }
 
 
+def regular_stock_check(stock, *, rank_verified, market_allowed):
+    """Display-only close checklist; does not change entry verdicts in the journal."""
+    late, turnover = stock.get("late") or {}, stock.get("turnover") or {}
+    rs, clv, support = late.get("relative_strength_pp"), late.get("close_location_pct"), late.get("support_status")
+    amount = turnover.get("정규장 거래대금(억원)")
+    amount_pass = turnover.get("정규장 1,500억원 충족")
+    passed, blocked, next_checks = [], [], []
+
+    def check(condition, ok, actual, revisit):
+        if ok is True:
+            passed.append(actual)
+        else:
+            blocked.append(f"{actual} ({'미확인' if ok is None else '미충족'} · 기준 {condition})")
+            next_checks.append(revisit)
+
+    if not rank_verified:
+        blocked.append("장 마감 거래대금 상위 60개 전체 순위 미검증")
+        next_checks.append("정규장 거래대금 순위 확인")
+    elif not market_allowed:
+        blocked.append("정규장 시장 판단이 보류")
+        next_checks.append("시장 판단이 검토 가능으로 바뀌는지 확인")
+    if "close_mismatch" in (late.get("flags") or []):
+        blocked.append("분봉 종가와 기준 종가 불일치")
+        next_checks.append("종가 일치 확인")
+    else:
+        check("지수 대비 > 0%p", rs > 0 if _number(rs) else None,
+              f"장 후반 지수 대비 {rs:+.2f}%p" if _number(rs) else "장 후반 상대강도", "지수보다 강해지는지 확인")
+        check("65% 이상", clv >= 65 if _number(clv) else None,
+              f"당일 범위 내 마감 {clv:.1f}%" if _number(clv) else "마감 위치", "당일 범위 상단 마감 확인")
+        held = support in {"held", "reclaimed"}
+        check("지지 유지·회복", True if held else False if support in {"broken", "lost", "failed"} else None,
+              "지지 유지" if support == "held" else "지지 회복" if support == "reclaimed" else "장 후반 지지",
+              "장 후반 지지 유지·회복 확인")
+    check("1,500억 원 이상", amount_pass if type(amount_pass) is bool and _number(amount) else None,
+          f"정규장 거래대금 {amount:,.2f}억 원" if _number(amount) else "정규장 거래대금",
+          "검증된 회차 자료에서 거래대금 1,500억 원 이상 확인")
+    return {"review": not blocked, "passed": passed, "blocked": blocked, "revisit": next_checks or
+            ["실제 진입 전 지지 유지와 현재 호가·체결 확인"]}
+
+
 def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/ubuntu/scanner-docs-sync"),
                  market_db=Path("/home/ubuntu/my-stock-scanner/stock_data.db")):
     date = day.isoformat()
@@ -387,8 +436,24 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
         allowed = summary["decision"] in {"검토 가능", "선별 검토"}
         late = {s["ticker"]: s.get("late") for s in packet.get("stocks", [])
                 if isinstance(s, dict) and s.get("ticker")}
+        stocks = {s['ticker']: s for s in packet.get('stocks', []) if isinstance(s, dict) and s.get('ticker')}
+        sectors = group_leaders(rows, verified=verified, allowed=allowed, late_by_ticker=late)
+        for sector in sectors:
+            for leader in sector['representatives']:
+                leader['close_check'] = regular_stock_check(stocks.get(leader['ticker']) or {},
+                                                           rank_verified=verified, market_allowed=allowed)
+        # Pending rank snapshots have shorter retention than the journal. Use only
+        # same-capture recorded stocks, without inventing returns or sector breadth.
+        archived = []
+        if not sectors and journal.get('day') == date and journal.get('captured') == summary['captured']:
+            for row in (journal.get('stocks') or [])[:3]:
+                if not isinstance(row, dict) or not _text(row.get('name'), 32):
+                    continue
+                archived.append({'name': _text(row['name'], 32), 'change': None,
+                                 'close_check': regular_stock_check(row, rank_verified=verified,
+                                                                    market_allowed=allowed)})
         summary["regular_leaders"] = {"count": len(rows), "verified": verified,
-                                      "sectors": group_leaders(rows, verified=verified, allowed=allowed, late_by_ticker=late)}
+                                      "sectors": sectors, "archived_stocks": archived}
         if verified and allowed:
             summary["eligible_evening"] = [r["ticker"] for r in rows if r.get("ticker") and
                                            isinstance(late.get(r["ticker"]), dict) and
