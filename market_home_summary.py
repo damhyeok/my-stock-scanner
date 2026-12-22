@@ -156,6 +156,61 @@ def _metric(feature, key):
     return val.get("value") if isinstance(val, dict) and val.get("available") else None
 
 
+def _nq_status(external, valid):
+    if valid:
+        return "이 회차에 저장된 NQ를 확인했어요."
+    if not external:
+        return "이 회차의 NQ 조회 기록이 서버에 없어요. 지금 CME에서 보는 값은 이 회차의 값이 아니므로 당시 판단에 넣지 않았어요."
+    return "저장된 자료가 이 회차의 NQ 계약·출처·조회시각 또는 60분 이내 시세 기준을 통과하지 못했어요. 방향 판단에서는 뺐어요."
+
+
+def read_daily_chart_context(db_path, day, captured):
+    """Read-only, point-in-time chart context; don't write to the journal or recompute its call."""
+    cutoff = _kst_stamp(captured)
+    if not cutoff or cutoff.date() != day or not db_path.is_file():
+        return []
+    try:
+        from index_daily_structure import LOOKBACK, analyze
+    except ImportError:
+        return []
+    result = []
+    as_of = day.strftime('%Y%m%d')
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+            db.row_factory = sqlite3.Row
+            for code, name in (("0001", "코스피"), ("1001", "코스닥")):
+                bars = db.execute("""SELECT trade_date,open,high,low,close FROM market_index_daily
+                    WHERE index_code=? AND trade_date<=? AND collected_at_kst IS NOT NULL
+                    AND replace(substr(collected_at_kst,1,19),'T',' ')<=?
+                    ORDER BY trade_date DESC LIMIT ?""", (code, as_of, cutoff.strftime('%Y-%m-%d %H:%M:%S'), LOOKBACK+1)).fetchall()
+                if len(bars) != LOOKBACK+1 or bars[0]['trade_date'] != as_of:
+                    continue
+                try:
+                    result.append((name, analyze(list(reversed(bars)))))
+                except (ValueError, TypeError, KeyError):
+                    continue
+    except sqlite3.Error:
+        return []
+    return [explain_chart(name, chart) for name,chart in result]
+
+
+def explain_chart(name, chart):
+    labels = {'descending_channel': '하락 채널', 'ascending_channel': '상승 채널', 'box': '횡보 박스'}
+    shape, position = chart.get('structure'), chart.get('position')
+    def zone(key):
+        z = chart.get(key) or {}
+        return f"{z['low']:,.2f}~{z['high']:,.2f}p" if all(_number(z.get(x)) for x in ('low','high')) else '확인 없음'
+    if shape not in labels:
+        return f"{name}: 상·하단이 반복 확인된 박스·채널은 없어요. 반복 고점에서 찾은 저항 {zone('resistance_zone')}, 반복 저점 지지 {zone('support_zone')}. 구조가 있다고 가정하지 않아요."
+    pos = {'upper':'상단 부근','lower':'하단 부근','middle':'중간','break_above':'상단 돌파 구간','break_below':'하단 이탈 구간'}.get(position, '위치 미확인')
+    note = ('상단을 지켜야 돌파가 이어지는지 판단할 수 있어요.' if position == 'break_above' else
+            '하단 이탈을 되돌리는지 확인하기 전에는 지지가 유지됐다고 보기 어려워요.' if position == 'break_below' else
+            '가까운 저항을 실제로 넘고 유지하는지 확인할 자리예요.' if position == 'upper' else
+            '지지 부근이라고 반등을 뜻하진 않아요. 저점이 버티는지 확인할 자리예요.' if position == 'lower' else
+            '중간에서는 지지와 저항 중 어느 쪽으로 움직이는지 지켜볼 자리예요.')
+    return f"{name}: {labels[shape]} {pos} · 지지 {zone('support_zone')} / 저항 {zone('resistance_zone')}. {note}"
+
+
 def quantified_basis(packet, journal, market_feature, nq):
     """Keep units, instruments and observation windows explicit."""
     lines = []
@@ -196,7 +251,7 @@ def quantified_basis(packet, journal, market_feature, nq):
     return lines[:3]
 
 
-def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
+def briefing_evidence(record, *, rank_verified, quality_blocked, nq, external=None):
     """Explain the recorded inputs; this display does not score or change either verdict."""
     if record.get("version") != "close-criteria-v1":
         return [], []
@@ -216,7 +271,7 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
         put("1. 해외 환경 [참고]", f"같은 회차·1시간 이내 NQ 확인 · 전일 정산가 대비 {pct:+.2f}% ({nq_value['quote']} KST)",
             "해외 기술주 방향만 참고. 단독 매수 조건은 아니에요.", side=pro if pct > 0 else con if pct < 0 else None)
     else:
-        put("1. 해외 환경 [미확인]", "기준: 같은 회차·1시간 이내 NQ · 실제: 검증된 NQ 미확인 → 방향 판단에서 제외")
+        put("1. 해외 환경 [미반영]", f"검증된 NQ 미확인. {_nq_status(external, nq)}")
 
     def by_index(key, convert):
         data = raw.get(key) or {}
@@ -229,7 +284,11 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
         def index_result(name, m, c):
             up = m >= .10 and c >= 65
             down = m <= -.10 and c <= 35
-            effect = ('상승 쪽 근거' if up else '하락 쪽 근거' if down else '이 조건만으로 방향을 지지하지 않음')
+            effect = ('장 막판까지 매수 힘이 유지됐다는 근거' if up else
+                      '장 막판까지 매도 압력이 남았다는 근거' if down else
+                      '반등은 있었지만 저가 쪽 마감이라 추격 근거가 약해요' if m > 0 and c < 35 else
+                      '고가 쪽에 마감했지만 막판에 추가 상승은 확인되지 않았어요' if c >= 65 else
+                      '장 후반 움직임과 종가 위치가 같은 방향을 확인해주지 않아요')
             verdict = '상승 충족' if up else '하락 충족' if down else '방향 조건 미충족'
             return f"{name} 14:50~15:20 {m:+.2f}% / 마감 위치 {c:.1f}% [{verdict}] → {effect}"
 
@@ -238,7 +297,7 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
         agree_down = len(domestic) == 2 and all(m <= -.10 and c <= 35 for _, (m,c) in domestic)
         high = [(name,m,c) for name,(m,c) in domestic if c >= 65]
         bounces = [(name,m,c) for name,(m,c) in domestic if m >= .10 and c < 65]
-        put("2. 국내 지수", f"기준: 상승 +0.10% 이상·마감 위치 65% 이상 / 하락 -0.10% 이하·35% 이하. 실제: {display}")
+        put("2. 국내 지수", f"{display}. 마감 위치는 당일 저가=0%, 고가=100%로 본 종가 위치예요. 고점 대비 하락률은 아니에요. 기준: 상승 +0.10% 이상·65% 이상, 하락 -0.10% 이하·35% 이하.")
         for name,(m,c) in domestic:
             if m >= .10 and c >= 65:
                 pro.append(f"상승 기준 +0.10%·마감 위치 65% 이상. {index_result(name,m,c)}")
@@ -250,7 +309,7 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
                 pro.append(f"{name} 마감 위치 {c:.1f}% ≥ 65% [부분 충족] → 상단 마감은 우호적이지만, 장 후반 {m:+.2f}%는 +0.10% 기준 미달.")
         if not agree_down and bounces:
             name,m,c = max(bounces, key=lambda x:x[1])
-            con.append(f"{name} 14:50~15:20 {m:+.2f}% ≥ +0.10%지만 마감 {c:.1f}% < 65% [미충족] → 반등만으로 상승 방향을 지지하기 어려워요.")
+            con.append(f"{name}은 14:50~15:20 {m:+.2f}% 반등했지만 당일 저가와 고가 사이 {c:.1f}%에서 끝났어요. 상단 마감 기준 65% 미충족이라 이 반등만 믿고 추격하기는 어려워요.")
     else:
         put("2. 국내 지수", "장 후반 수익률·당일 범위 내 마감 위치 미확인")
 
@@ -261,17 +320,15 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq):
         put("3. 주도 섹터 [충족]", f"검증 표본 2종목 이상·과반 상승·중앙값 양수. {_text(s['name'],35)} {s['total']}개 중 {s['rising']}개 상승, 중앙값 {s['median_pct']:+.2f}%",
             "상승이 표본 내 여러 종목에 퍼졌어요.", side=pro)
     else:
-        put("3. 주도 섹터 [미확인]", "기준: 검증 표본 2종목 이상·과반 상승·중앙값 양수 → 주도 섹터 근거로 쓰지 않아요.")
+        put("3. 주도 섹터 [확정 못 함]", "정규장 거래대금 상위 60개 전체 순위가 확인되지 않아 시장 주도 섹터를 확정하지 않았어요. 확인한 종목에서 오른 섹터는 별도로 볼 수 있어요." if not rank_verified else "확정 표본 안에서 2종목 이상·과반 상승·중앙값 양수를 함께 만족한 섹터가 기록되지 않았어요.")
 
     recent = by_index(4, lambda r: r.get('change_pct') if _number(r.get('change_pct')) else None)
     put("4. 최근 5거래일 [참고]", "5거래일 전 종가 대비 " + (" · ".join(f"{n} {p:+.2f}%" for n,p in recent) or "미확인"),
-        "최근 방향의 참고치이며 오늘 지수와 별개 신호로 중복 계산하지 않아요." if recent else "",
-        side=(pro if all(p > 0 for _,p in recent) else con if all(p < 0 for _,p in recent) else None)
-        if len(recent) == 2 else None)
+        "오늘 움직임이 최근 한 주 흐름을 이어간 건지, 하루만 반대로 움직인 건지 비교해요. 5일은 고정 비교 기간이지 검증된 최적 기간이나 내일 시가 신호가 아니에요." if recent else "")
     boxes = by_index(5, lambda r: r if all(_number(r.get(k)) for k in ('low','high','position')) else None)
-    put("5. 최근 20거래일 박스권 [참고]", "직전 20일 고저 범위 · " + (" · ".join(
+    put("5. 최근 20거래일 고저 범위 [보조]", "직전 20일 고저 범위 · " + (" · ".join(
         f"{n} {r['low']:,.2f}~{r['high']:,.2f}p 중 위치 {r['position']:.1f}%" for n,r in boxes) or "미확인"),
-        "범위 안 위치로, 그 자체가 돌파나 반등 신호는 아니에요." if boxes else "")
+        "한 달 안팎의 최근 고가·저가에 얼마나 가까운지 보는 기준자예요. 반복 지지·저항으로 그린 박스나 기울어진 채널과는 달라요." if boxes else "")
 
     flow = by_index(6, lambda r: r if any(r.get(k) in ('순매수','순매도','0')
                     for k in ('foreign','institution','individual')) else None)
@@ -348,7 +405,7 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
     nq = _verified_nq(external or {}, packet)
     basis_lines = quantified_basis(packet, journal, market_feature or {}, nq)
     logged = journal.get("criteria_record") or {}
-    briefing, criteria = briefing_evidence(logged, rank_verified=verified, nq=nq,
+    briefing, criteria = briefing_evidence(logged, rank_verified=verified, nq=nq, external=external,
                                           quality_blocked=not market or bool(market.get("quality_blocking")))
     outlook = journal.get("market_index_outlook") or {}
     forecasts = {code: direction for code in ("0001", "1001")
@@ -370,7 +427,7 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
         "reasons": reasons[:3], "cautions": (warnings + cautions)[:3],
         "observations": picks[:3], "events": _event_items(packet, date, slot),
         "source": "GPT 검토 요약" if gpt else "서버 자동 판정 요약",
-        "gpt": gpt, "nq": nq,
+        "gpt": gpt, "nq": nq, "nq_status": _nq_status(external, nq),
         "basis": basis_lines,
         "briefing_evidence": briefing, "criteria_lines": criteria, "index_outlook": forecasts,
     }
@@ -416,6 +473,26 @@ def regular_stock_check(stock, *, rank_verified, market_allowed):
             ["실제 진입 전 지지 유지와 현재 호가·체결 확인"]}
 
 
+def briefing_takeaway(summary):
+    regular = summary.get('regular_leaders') or {}
+    forecasts = summary.get('index_outlook') or {}
+    view = []
+    if summary.get('decision') == '보류':
+        view.append("이 회차에서는 종가 진입을 보류해요.")
+    elif summary.get('decision') in {'검토 가능', '선별 검토'}:
+        view.append("시장 신호만 보고 사기보다, 정규장 종목별 체크리스트를 통과한 종목을 따로 보세요.")
+    else:
+        return ""
+    if forecasts.get('0001') == forecasts.get('1001') == '유보':
+        view.append("두 지수 모두 다음 시가 방향을 단정할 근거가 부족해요.")
+    if summary.get('rank_status') == '미확정':
+        view.append("종목은 상위 거래대금 순위가 확인되기 전까지 관찰만 해요.")
+    if summary.get('rank_status') == '미확정' and (sectors := regular.get('sectors')):
+        s = sectors[0]
+        view.append(f"{s['name']}은 확인한 {s['count']}개 중 {s['up']}개가 올라 관찰할 만하지만, 시장 전체 주도 섹터로 확정한 건 아니에요.")
+    return ' '.join(view)
+
+
 def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/ubuntu/scanner-docs-sync"),
                  market_db=Path("/home/ubuntu/my-stock-scanner/stock_data.db")):
     date = day.isoformat()
@@ -454,6 +531,8 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
                                                                     market_allowed=allowed)})
         summary["regular_leaders"] = {"count": len(rows), "verified": verified,
                                       "sectors": sectors, "archived_stocks": archived}
+        summary['daily_chart_context'] = read_daily_chart_context(market_db, day, summary['captured'])
+        summary['takeaway'] = briefing_takeaway(summary)
         if verified and allowed:
             summary["eligible_evening"] = [r["ticker"] for r in rows if r.get("ticker") and
                                            isinstance(late.get(r["ticker"]), dict) and
