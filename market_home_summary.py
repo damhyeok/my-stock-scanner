@@ -183,10 +183,20 @@ def read_daily_chart_context(db_path, day, captured):
                     WHERE index_code=? AND trade_date<=? AND collected_at_kst IS NOT NULL
                     AND replace(substr(collected_at_kst,1,19),'T',' ')<=?
                     ORDER BY trade_date DESC LIMIT ?""", (code, as_of, cutoff.strftime('%Y-%m-%d %H:%M:%S'), LOOKBACK+1)).fetchall()
-                if len(bars) != LOOKBACK+1 or bars[0]['trade_date'] != as_of:
+                later = len(bars) != LOOKBACK+1 or bars[0]['trade_date'] != as_of
+                if later:
+                    # Close bars can be archived after the briefing cutoff. Keep
+                    # them strictly separate as retrospective context, never as evidence.
+                    bars = db.execute("""SELECT trade_date,open,high,low,close FROM market_index_daily
+                        WHERE index_code=? AND trade_date<=? ORDER BY trade_date DESC LIMIT ?""",
+                        (code, as_of, LOOKBACK+1)).fetchall()
+                if len(bars) != LOOKBACK+1:
                     continue
                 try:
-                    result.append((name, analyze(list(reversed(bars)))))
+                    chart_day = bars[0]['trade_date']
+                    label = (f"{name} ({chart_day[4:6]}/{chart_day[6:]} 일봉 기준 · 해당일 일봉 미확인)"
+                             if chart_day != as_of else f"{name} (사후 차트 참고)" if later else name)
+                    result.append((label, analyze(list(reversed(bars)))))
                 except (ValueError, TypeError, KeyError):
                     continue
     except sqlite3.Error:
