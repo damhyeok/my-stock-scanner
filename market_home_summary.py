@@ -516,6 +516,70 @@ def briefing_takeaway(summary):
     return ' '.join(view)
 
 
+def close_display_rank(path, day):
+    """Current rank is separate from the frozen 16:00 verdict. Never publish candidate quotes."""
+    empty = {"status": "unavailable", "rows": []}
+    if not path.is_file():
+        return empty
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("BEGIN")
+            state = db.execute("SELECT status FROM krx_close_rank_status WHERE trade_date=?", (day,)).fetchone()
+            if not state:
+                return empty
+            if state[0] == "complete":
+                rows = db.execute("""SELECT ticker,name,sector,close,trading_value,fluctuation_rate
+                    FROM daily_stocks WHERE date=? AND session='정규장(16:00)' AND category='VOLUME_TOP_60'
+                    AND data_source='KIS_KRX_CLOSE_PRE1540' ORDER BY trading_value DESC,ticker LIMIT 61""", (day,)).fetchall()
+                if len(rows) != 60 or len({r[0] for r in rows}) != 60:
+                    return empty
+            elif state[0] == "incomplete":
+                pending = db.execute("SELECT payload FROM krx_close_pending WHERE trade_date=?", (day,)).fetchone()
+                if not pending:
+                    return empty
+                data = json.loads(pending[0])
+                sectors = dict(db.execute("SELECT ticker,sector FROM daily_stocks WHERE date=? AND sector<>'' ORDER BY collected_at_kst", (day,)))
+                rows = []
+                for candidate in data["candidates"]:
+                    ticker = candidate["ticker"]
+                    snap = data["snapshots"].get(ticker)
+                    if not isinstance(snap, dict):
+                        continue
+                    price, value = snap.get("close"), snap.get("trading_value")
+                    if not all(_number(x) and x > 0 for x in (price, value)) or value > candidate["trading_value"]:
+                        continue
+                    rows.append((ticker, candidate["name"], sectors.get(ticker, "미분류"), price, value, None))
+                rows.sort(key=lambda r: (-r[4],r[0]))
+                rows = rows[:60]
+            else:
+                return empty
+        if not rows or len({r[0] for r in rows}) != len(rows) or any(
+            not re.fullmatch(r"[0-9A-Z]{6}",r[0]) or not all(_number(x) and x > 0 for x in r[3:5]) for r in rows
+        ):
+            return empty
+        return {"status": state[0], "rows": [
+            dict(ticker=t, name=_text(n, 40), sector=_text(s, 40) or "미분류", close=p, trading_value=v,
+                 change=rate if _number(rate) else None) for t,n,s,p,v,rate in rows]}
+    except (sqlite3.Error, OSError, TypeError, KeyError, ValueError, AttributeError):
+        return empty
+
+
+def archived_display_rank(packet):
+    """The original packet can outlive the pending quotes. It has turnover, not prices."""
+    rows = []
+    for stock in packet.get('stocks') or []:
+        if not isinstance(stock, dict):
+            continue
+        value = (stock.get('turnover') or {}).get('정규장 거래대금(억원)')
+        ticker = stock.get('ticker')
+        if _number(value) and value > 0 and isinstance(ticker, str) and re.fullmatch(r'[0-9A-Z]{6}', ticker):
+            rows.append(dict(ticker=ticker, name=_text(stock.get('name'),40), sector=_text(stock.get('sector'),40),
+                             close=None, change=None, trading_value=round(value*100000000)))
+    if not rows or len({r['ticker'] for r in rows}) != len(rows):
+        return {'status': 'unavailable', 'rows': []}
+    return {'status':'archived', 'rows': sorted(rows, key=lambda r:(-r['trading_value'],r['ticker']))[:60]}
+
+
 def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/ubuntu/scanner-docs-sync"),
                  market_db=Path("/home/ubuntu/my-stock-scanner/stock_data.db")):
     date = day.isoformat()
@@ -530,6 +594,10 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
     feature = (market_record.get("bundle") or {}).get("market_features") or {}
     external = _read_json(sync_root / "market-external-context" / f"{date}-{slot.replace(':', '')}.json", 8_192)
     summary = project_summary(packet, journal, gpt, day, slot, feature, external)
+    if slot == "16:00":
+        summary["close_display_rank"] = close_display_rank(market_db, day.strftime("%Y%m%d"))
+        if summary['close_display_rank']['status'] == 'unavailable' and summary.get('available') and not packet.get('rank_complete'):
+            summary['close_display_rank'] = archived_display_rank(packet)
     if slot == "16:00" and summary.get("available"):
         rows, current_rank = read_regular_observations(market_db, day.strftime("%Y%m%d"))
         verified = current_rank and packet.get("rank_complete") is True
