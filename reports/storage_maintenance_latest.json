@@ -1,6 +1,6 @@
 {
-  "started_at_kst": "2026-12-24T18:30:13+09:00",
-  "completed_at_kst": "2026-12-24T18:32:47+09:00",
+  "started_at_kst": "2026-12-25T18:30:09+09:00",
+  "completed_at_kst": "2026-12-25T18:32:42+09:00",
   "policy": {
     "stock_data": {
       "etf_strength_display": [
@@ -171,10 +171,10 @@
   },
   "disk": {
     "total_bytes": 48274628608,
-    "used_bytes_before": 12000931840,
-    "used_bytes_after": 12000935936,
-    "free_bytes_after": 36256915456,
-    "used_percent": 24.86,
+    "used_bytes_before": 11994099712,
+    "used_bytes_after": 11994107904,
+    "free_bytes_after": 36263743488,
+    "used_percent": 24.85,
     "status": "OK"
   },
   "databases": {
@@ -186,19 +186,19 @@
       "deleted_rows": {
         "etf_strength_display": 0,
         "etf_strength_opens": 0,
-        "etf_strength_minutes": 6630,
+        "etf_strength_minutes": 0,
         "foreign_broker_daily": 0,
         "foreign_broker_universe": 0,
         "foreign_broker_closes": 0,
         "foreign_broker_attempts": 0,
-        "foreign_broker_runs": 18,
+        "foreign_broker_runs": 1,
         "etf_sector_snapshots": 0,
         "etf_sector_daily": 0,
-        "etf_sector_holdings": 2142,
+        "etf_sector_holdings": 0,
         "etf_sector_runs": 0,
         "daily_stocks": 0,
-        "stock_news": 1503,
-        "intraday_stock_bars": 26586,
+        "stock_news": 0,
+        "intraday_stock_bars": 0,
         "stock_turnover_minutes": 0,
         "top60_turnover_features": 0,
         "overnight_context": 0,
@@ -257,10 +257,10 @@
   "git": {
     "before": {
       "exists": true,
-      "count_objects": "count: 2041\nsize: 8412\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
+      "count_objects": "count: 2128\nsize: 8760\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
       "return_code": 0,
-      "loose_objects": 2041,
-      "loose_bytes": 8613888,
+      "loose_objects": 2128,
+      "loose_bytes": 8970240,
       "packed_bytes": 2388670464
     },
     "gc": {
@@ -270,10 +270,10 @@
     },
     "after": {
       "exists": true,
-      "count_objects": "count: 2041\nsize: 8412\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
+      "count_objects": "count: 2128\nsize: 8760\nin-pack: 23906\npacks: 4\nsize-pack: 2332686\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0",
       "return_code": 0,
-      "loose_objects": 2041,
-      "loose_bytes": 8613888,
+      "loose_objects": 2128,
+      "loose_bytes": 8970240,
       "packed_bytes": 2388670464
     }
   }
