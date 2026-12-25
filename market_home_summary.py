@@ -483,6 +483,19 @@ def regular_stock_check(stock, *, rank_verified, market_allowed):
             ["실제 진입 전 지지 유지와 현재 호가·체결 확인"]}
 
 
+def unranked_observations(stocks):
+    """Only individually verified, same-round stock conditions; never promote to a ranked pick."""
+    result = []
+    for ticker, stock in stocks.items():
+        name = _text(stock.get('name'), 32)
+        if not name or not re.fullmatch(r'[A-Z0-9]{6}',ticker):
+            continue
+        check = regular_stock_check(stock, rank_verified=True, market_allowed=True)
+        if check['review'] and stock['turnover']['정규장 거래대금(억원)'] >= 1500:
+            result.append({'name': name, 'ticker': ticker, 'passed': check['passed']})
+    return sorted(result, key=lambda x:x['ticker'])
+
+
 def briefing_takeaway(summary):
     regular = summary.get('regular_leaders') or {}
     forecasts = summary.get('index_outlook') or {}
@@ -524,6 +537,9 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
         late = {s["ticker"]: s.get("late") for s in packet.get("stocks", [])
                 if isinstance(s, dict) and s.get("ticker")}
         stocks = {s['ticker']: s for s in packet.get('stocks', []) if isinstance(s, dict) and s.get('ticker')}
+        if not verified:
+            summary['unranked_observations'] = unranked_observations(stocks)
+            summary['rank_recovered_later'] = current_rank
         sectors = group_leaders(rows, verified=verified, allowed=allowed, late_by_ticker=late)
         for sector in sectors:
             for leader in sector['representatives']:
