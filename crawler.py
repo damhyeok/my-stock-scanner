@@ -270,7 +270,6 @@ class StockCrawler:
             all_data = []
             regular_close = self._get_session_name() == "정규장(16:00)"
             close_cache = {}
-            late_close_tickers = set()
 
             def get_close(ticker):
                 if ticker not in close_cache:
@@ -279,21 +278,9 @@ class StockCrawler:
                             f"date={self.target_date} ticker={ticker}",
                             lambda: self._get_regular_close_with_fallback(ticker, headers),
                         )
-                    except KisCloseRequestError as error:
-                        if str(error) in {"no_regular_close_bar", "empty_minute_output"}:
-                            late_close_tickers.add(ticker)
+                    except KisCloseRequestError:
                         close_cache[ticker] = None
                 return close_cache[ticker]
-
-            def retry_missing_close(ticker, check_only=False):
-                if check_only:
-                    return ticker in late_close_tickers
-                time.sleep(0.36)
-                try:
-                    close_cache[ticker] = self._get_regular_close_with_fallback(ticker, headers)
-                    print(f"[KRX Close] {ticker} delayed retry recovered")
-                except KisCloseRequestError as error:
-                    print(f"[KRX Close] {ticker} delayed retry unresolved: {error}")
 
             def fetch_rank_range(min_price, max_price):
                 params = {
@@ -369,19 +356,8 @@ class StockCrawler:
                         "name": [item.get("hts_kor_isnm", "") for item in all_data],
                     }), log=False).drop_duplicates("ticker").itertuples():
                         known.append((values_by_ticker.get(item.ticker, 0), item.ticker))
-                    cutoff = 0
-                    candidates = []
-                    for upper, ticker in sorted(known, reverse=True):
-                        if cutoff and upper < cutoff:
-                            break
-                        if not upper or not ticker:
-                            continue
-                        snapshot = get_close(ticker)
-                        if snapshot is not None:
-                            candidates.append(snapshot["trading_value"])
-                            if len(candidates) >= 60:
-                                cutoff = sorted(candidates, reverse=True)[59]
-                    return cutoff
+                    values = sorted((v for v,t in known if t and v > 0), reverse=True)
+                    return values[59] if len(values) >= 60 else 0
                 ranked_values = sorted(values_by_ticker.values(), reverse=True)
                 return ranked_values[59] if len(ranked_values) >= 60 else 0
 
@@ -450,24 +426,13 @@ class StockCrawler:
             df_merged['ticker'] = df_merged['ticker'].astype(str).str.zfill(6)
             df_merged = df_merged.drop_duplicates(subset=['ticker'], keep='first')
             df_merged = self._exclude_exchange_traded_products(df_merged)
+            df_merged = df_merged.sort_values(['trading_value','ticker'], ascending=[False,True]).head(60).copy()
             if regular_close:
-                candidates = df_merged.to_dict("records")
-                try:
-                    corrected = rank_with_delayed_retry(
-                        candidates, get_close, retry_missing_close, time.sleep,
-                        report_issue=lambda ticker, reason: print(
-                            f"[KRX Close] date={self.target_date} ticker={ticker} reason={reason}"
-                        ),
-                    )
-                except CloseRankingIncomplete:
-                    try:
-                        self.save_pending_close_ranking(candidates, close_cache)
-                    except sqlite3.Error as error:
-                        print(f"[KRX Close Recovery Warning] could not retain candidates: {type(error).__name__}")
-                    raise
-                df_merged = pd.DataFrame(corrected, columns=df_merged.columns)
-            else:
-                df_merged = df_merged.sort_values('trading_value', ascending=False).head(60).copy()
+                if (len(df_merged) != 60 or not df_merged['ticker'].str.fullmatch(r'[A-Z0-9]{6}').all()
+                        or not df_merged['trading_value'].gt(0).all() or not df_merged['close'].gt(0).all()):
+                    raise CloseRankingIncomplete("KIS rank snapshot incomplete")
+                self.kis_rank_candidates = df_merged.to_dict("records")
+                self.kis_rank_lookup = get_close
 
             df_merged = df_merged.drop(columns=["prdy_vrss", "prdy_vrss_sign"], errors="ignore")
 
@@ -1286,7 +1251,7 @@ class StockCrawler:
         session = self._get_session_name()
         data_source = "NXT" if session == "시간외(20:30)" else "KIS"
         if session == "정규장(16:00)" and category == "VOLUME_TOP_60":
-            data_source = "KIS_KRX_CLOSE_PRE1540"
+            data_source = "KIS_KRX_RANK" if getattr(self, 'kis_rank_candidates', None) else "KIS_KRX_CLOSE_PRE1540"
         
         print(f"[{session}] 데이터를 DB에 저장 중...")
         print(
@@ -1339,13 +1304,14 @@ class StockCrawler:
                 self.scheduled_cron or 'manual', category
             ))
             
-    def save_pending_close_ranking(self, candidates, snapshots):
+    def save_pending_close_ranking(self, candidates, snapshots, basis=None):
         fields = ("ticker", "name", "trading_value", "close", "market_cap", "prdy_vrss", "prdy_vrss_sign")
         retained = [{key: row.get(key) for key in fields} for row in candidates]
-        payload = json.dumps({"candidates": retained, "snapshots": snapshots}, ensure_ascii=False)
+        payload = json.dumps({"candidates": retained, "snapshots": snapshots, "basis": basis}, ensure_ascii=False)
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("CREATE TABLE IF NOT EXISTS krx_close_pending (trade_date TEXT PRIMARY KEY, payload TEXT NOT NULL)")
-            conn.execute("DELETE FROM krx_close_pending WHERE trade_date < ?", (self.target_date,))
+            cutoff = (datetime.strptime(self.target_date, "%Y%m%d") - timedelta(days=45)).strftime("%Y%m%d")
+            conn.execute("DELETE FROM krx_close_pending WHERE trade_date < ?", (cutoff,))
             conn.execute("INSERT OR REPLACE INTO krx_close_pending VALUES (?,?)", (self.target_date, payload))
 
     def recover_close_ranking(self):
@@ -1357,9 +1323,11 @@ class StockCrawler:
                 return False
             source = conn.execute("SELECT payload FROM krx_close_pending WHERE trade_date=?", (self.target_date,)).fetchone()
             status = conn.execute("SELECT status FROM krx_close_rank_status WHERE trade_date=?", (self.target_date,)).fetchone()
-        if not source or not status or status[0] != "incomplete":
+        if not source or not status:
             return False
         frozen = json.loads(source[0])
+        if status[0] != "incomplete" and frozen.get("basis") != "KIS_KRX_RANK":
+            return False
         cached = {ticker: value for ticker, value in frozen["snapshots"].items() if value is not None}
         headers = {"appkey": self.kis_app_key, "appsecret": self.kis_app_secret, "custtype": "P",
                    "content-type": "application/json; charset=utf-8"}
@@ -1372,6 +1340,17 @@ class StockCrawler:
                     print(f"[KRX Close Recovery] {ticker}: {error}")
                     cached[ticker] = None
             return cached[ticker]
+        if frozen.get("basis") == "KIS_KRX_RANK":
+            if len(cached) == len(frozen["candidates"]):
+                return False
+            for row in frozen["candidates"]:
+                if row["ticker"] not in cached:
+                    get_close(row["ticker"])
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
+                frozen["snapshots"] = cached
+                conn.execute("UPDATE krx_close_pending SET payload=? WHERE trade_date=? AND payload=?",
+                             (json.dumps(frozen, ensure_ascii=False), self.target_date, source[0]))
+            return False
         ranked = rank_at_close(frozen["candidates"], get_close)
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             sectors = {}
@@ -1562,7 +1541,18 @@ class StockCrawler:
             self.save_to_db(df_for_top, 'FOREIGN_TOP_30')
             self.save_to_db(df_inst_top, 'INST_TOP_30')
             if session == "정규장(16:00)":
-                self.save_close_rank_status("complete")
+                self.save_close_rank_status("complete", "KIS_KRX_RANK")
+                candidates = self.kis_rank_candidates
+                snapshots = {}
+                for item in candidates:
+                    try:
+                        snapshots[item['ticker']] = self.kis_rank_lookup(item['ticker'])
+                    except Exception as exc:
+                        print(f"[KRX Close Evidence] {item['ticker']} {type(exc).__name__}")
+                try:
+                    self.save_pending_close_ranking(candidates, snapshots, basis="KIS_KRX_RANK")
+                except sqlite3.Error as error:
+                    print(f"[KRX Close Evidence] {type(error).__name__}; KIS rank preserved")
         # Isolate this optional ranking from the original snapshots and collectors.
         # New rise-only tickers need their own lookup, not df_all.iloc[0].
         if not is_nxt_afterhours:

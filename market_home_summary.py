@@ -528,9 +528,14 @@ def close_display_rank(path, day):
             if not state:
                 return empty
             if state[0] == "complete":
+                kis = db.execute("""SELECT ticker,name,sector,close,trading_value,fluctuation_rate
+                    FROM daily_stocks WHERE date=? AND session='정규장(16:00)' AND category='VOLUME_TOP_60'
+                    AND data_source='KIS_KRX_RANK' ORDER BY trading_value DESC,ticker LIMIT 61""", (day,)).fetchall()
                 rows = db.execute("""SELECT ticker,name,sector,close,trading_value,fluctuation_rate
                     FROM daily_stocks WHERE date=? AND session='정규장(16:00)' AND category='VOLUME_TOP_60'
                     AND data_source='KIS_KRX_CLOSE_PRE1540' ORDER BY trading_value DESC,ticker LIMIT 61""", (day,)).fetchall()
+                if kis:
+                    rows = kis
                 if len(rows) != 60 or len({r[0] for r in rows}) != 60:
                     return empty
             elif state[0] == "incomplete":
@@ -557,7 +562,7 @@ def close_display_rank(path, day):
             not re.fullmatch(r"[0-9A-Z]{6}",r[0]) or not all(_number(x) and x > 0 for x in r[3:5]) for r in rows
         ):
             return empty
-        return {"status": state[0], "rows": [
+        return {"status": "kis" if state[0] == 'complete' and kis else state[0], "rows": [
             dict(ticker=t, name=_text(n, 40), sector=_text(s, 40) or "미분류", close=p, trading_value=v,
                  change=rate if _number(rate) else None) for t,n,s,p,v,rate in rows]}
     except (sqlite3.Error, OSError, TypeError, KeyError, ValueError, AttributeError):
@@ -600,6 +605,11 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
             summary['close_display_rank'] = archived_display_rank(packet)
     if slot == "16:00" and summary.get("available"):
         rows, current_rank = read_regular_observations(market_db, day.strftime("%Y%m%d"))
+        rank = summary['close_display_rank']
+        if rank['status'] == 'kis':
+            rows = [r for r in rank['rows'] if r.get('change') is not None]
+            current_rank = packet.get('rank_basis') == 'KIS_KRX_RANK'
+            summary['rank_basis'] = 'KIS_KRX_RANK'
         verified = current_rank and packet.get("rank_complete") is True
         allowed = summary["decision"] in {"검토 가능", "선별 검토"}
         late = {s["ticker"]: s.get("late") for s in packet.get("stocks", [])
@@ -630,7 +640,9 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
         if verified and allowed:
             summary["eligible_evening"] = [r["ticker"] for r in rows if r.get("ticker") and
                                            isinstance(late.get(r["ticker"]), dict) and
-                                           _night_eligible(late[r["ticker"]])]
+                                           _night_eligible(late[r["ticker"]]) and
+                                           (not summary.get('rank_basis') or regular_stock_check(
+                                               stocks[r['ticker']],rank_verified=True,market_allowed=True)['review'])]
             summary["evening_regular_evidence"] = {
                 ticker: {key: late[ticker][key] for key in ("relative_strength_pp", "close_location_pct", "support_status")}
                 for ticker in summary["eligible_evening"] if re.fullmatch(r"[A-Z0-9]{6}", ticker)

@@ -85,9 +85,10 @@ def take_evidence(db, packet, index, next_day, *, nq=None, calendar=None):
     frozen_stock_set = {s.get("ticker") for s in packet.get("stocks") or [] if isinstance(s,dict)}
     if packet.get("rank_complete") and len(frozen_stock_set) == 60:
         buckets = {}
+        source = "KIS_KRX_RANK" if packet.get("rank_basis") == "KIS_KRX_RANK" else "KIS_KRX_CLOSE_PRE1540"
         members = rows(db, """SELECT ticker,sector,fluctuation_rate FROM daily_stocks WHERE date=?
-            AND session='정규장(16:00)' AND category='VOLUME_TOP_60' AND data_source='KIS_KRX_CLOSE_PRE1540'
-            AND replace(substr(collected_at_kst,1,19),'T',' ')<=?""", (day, stamp))
+            AND session='정규장(16:00)' AND category='VOLUME_TOP_60' AND data_source=?
+            AND replace(substr(collected_at_kst,1,19),'T',' ')<=?""", (day, source, stamp))
         for ticker, sector, value in members:
             if ticker in frozen_stock_set and sector and sector not in {"기타", "미분류"} and number(value):
                 buckets.setdefault(sector, {})[ticker] = value

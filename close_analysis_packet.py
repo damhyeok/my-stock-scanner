@@ -70,7 +70,7 @@ def enrich_saved_close(db, data):
     day = date.fromisoformat(data["date"]).strftime("%Y%m%d")
     db.row_factory = sqlite3.Row
     revised = dict(data)
-    if not data["rank_complete"]:
+    if not data["rank_complete"] and data.get("rank_basis") != "KIS_KRX_RANK":
         frozen = select(db, "krx_close_pending",
                         "SELECT payload FROM krx_close_pending WHERE trade_date=?", (day,))
         if frozen:
@@ -130,6 +130,19 @@ def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSI
             stocks = [dict(fields(row, "ticker name sector"), late=late[row["ticker"]],
                            turnover=verified_turnover(row["trading_value"]))
                       for row in candidates if row["ticker"] in late]
+    kis = []
+    if close:
+        from closing_evidence import kis_rank_universe
+        kis = kis_rank_universe(db, day)
+        if kis and all(r['collected_at_kst'] and iso_day + ' 16:00:00' <= r['collected_at_kst'] <=
+                       now.strftime('%Y-%m-%d %H:%M:%S') for r in kis):
+            verified = True
+            top = kis
+            stocks = [dict(fields(row, "ticker name sector"), late=late.get(row["ticker"]) if row["close"] else None,
+                           verified_close=row["close"], turnover=verified_turnover(row["regular_value"]),
+                           kis_rank_value=row["trading_value"]) for row in kis]
+        else:
+            kis = []
     index = by_key(pick("market_index_structure", "index_code,payload",
                        "trade_date=? AND version='daily_structure_v1'", (day,)),
                    "index_code", "as_of structure position support_zone resistance_zone upper_break_level lower_break_level") if close else {}
@@ -158,6 +171,7 @@ def packet(db, day, run_id, now, *, slot="16:00", cron=CLOSE_CRON, session=SESSI
     events = ctx.get("events", {})
     counts = Counter(row["sector"] for row in stocks if verified and row["sector"] and row["sector"] != "기타")
     return dict(date=iso_day, slot=slot, captured_at_kst=now.isoformat(timespec="seconds"), rank_complete=verified,
+                rank_basis="KIS_KRX_RANK" if kis else None,
                 stock_observed_at_kst=top[0]["collected_at_kst"] if verified else None,
                 market=market[0] if market else None, index=index, cash_flow=flow, stocks=stocks,
                 sectors=sorted(counts.items(), key=lambda v: (-v[1], v[0]))[:8],
@@ -190,6 +204,8 @@ def render(data):
              "시장 판정: " + (compact(data["market"]) if data["market"] else "미확인")]
     if data.get("reconstructed_at_kst"):
         lines.insert(5, "복구 생성: " + data["reconstructed_at_kst"] + " (저장된 회차를 재구성)")
+    if data.get("rank_basis") == "KIS_KRX_RANK":
+        lines[7 if data.get("reconstructed_at_kst") else 6] = "KIS 16시 거래대금 상위 60종목 · 정규장 거래대금 순위와 다를 수 있음. 종가 확인 " + str(sum(bool(s.get("verified_close")) for s in data["stocks"])) + "/60"
     if data.get("close_recovered_at_kst"):
         lines.insert(5, "마감 순위 장후 검증: " + data["close_recovered_at_kst"]
                      + " (16시 당시에는 미완료)")
@@ -216,6 +232,8 @@ def render(data):
     for n, stock in enumerate(data["stocks"] if close else data["stocks"][:12], 1):
         prefix = f"{n}. " if data["rank_complete"] else "- "
         lines.append(f'{prefix}{fmt(stock["name"])} ({stock["ticker"]}), {fmt(stock["sector"])}')
+        if data.get("rank_basis") == "KIS_KRX_RANK":
+            lines.append(f'KIS 순위 거래대금 {stock["kis_rank_value"] / 1e8:,.2f}억원 · 정규장 종가 {fmt(stock.get("verified_close"))}')
         key, label = ("late", "장 후반") if close else ("relative", "장중 상대강도")
         lines.append(label + ": " + (compact(stock[key]) if stock.get(key) else "미확인"))
         lines.append("거래대금: " + (compact(stock["turnover"]) if stock["turnover"] else "미확인"))

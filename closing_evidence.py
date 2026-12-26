@@ -7,6 +7,33 @@ SESSION = "정규장(16:00)"
 VERIFIED = "KIS_KRX_CLOSE_PRE1540"
 
 
+def kis_rank_universe(db, day):
+    """Keep KIS membership and order even when an individual close is absent."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='daily_stocks'").fetchone():
+        return []
+    cols = {r[1] for r in db.execute("PRAGMA table_info(daily_stocks)")}
+    if not {"data_source","category","date","session","ticker","name","sector","trading_value","collected_at_kst"} <= cols:
+        return []
+    rows = db.execute("""SELECT ticker,name,sector,trading_value,collected_at_kst FROM daily_stocks
+        WHERE date=? AND session=? AND category='VOLUME_TOP_60' AND data_source='KIS_KRX_RANK'
+        ORDER BY trading_value DESC,ticker LIMIT 61""", (day,SESSION)).fetchall()
+    if len(rows) != 60 or len({r[0] for r in rows}) != 60 or not all(r[3] and r[3]>0 for r in rows):
+        return []
+    snapshots = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='krx_close_pending'").fetchone():
+        item = db.execute("SELECT payload FROM krx_close_pending WHERE trade_date=?", (day,)).fetchone()
+        if item:
+            frozen = json.loads(item[0])
+            if frozen.get("basis") == "KIS_KRX_RANK" and {r["ticker"] for r in frozen.get("candidates", [])} == {r[0] for r in rows}:
+                snapshots = frozen.get("snapshots", {})
+    result = []
+    for ticker,name,sector,value,stamp in rows:
+        snap = snapshots.get(ticker) or {}
+        result.append(dict(ticker=ticker,name=name,sector=sector,trading_value=value,collected_at_kst=stamp,
+                           close=snap.get("close"), regular_value=snap.get("trading_value")))
+    return result
+
+
 def verified_universe(db, day):
     """Exact KRX snapshots only; an incomplete universe is not a ranking."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='krx_close_rank_status'").fetchone():
@@ -15,6 +42,10 @@ def verified_universe(db, day):
     if not status:
         return [], False
     if status[0] == "complete":
+        ranked = kis_rank_universe(db, day)
+        if ranked:
+            return [dict(r, trading_value=r["regular_value"], data_source=VERIFIED)
+                    for r in ranked if r["close"] and r["regular_value"]], False
         rows = db.execute("SELECT ticker,name,close,trading_value,sector FROM daily_stocks "
                           "WHERE date=? AND session=? AND category='VOLUME_TOP_60' AND data_source=? "
                           "ORDER BY trading_value DESC,ticker LIMIT 61", (day, SESSION, VERIFIED)).fetchall()

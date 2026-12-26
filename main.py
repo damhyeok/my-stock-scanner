@@ -150,7 +150,12 @@ def main():
             try:
                 from late_session_features import run as run_late_features
 
-                summary = run_late_features(crawler.db_path, crawler.target_date, save=True)
+                from closing_evidence import verified_universe
+                from contextlib import closing
+                with closing(sqlite3.connect(crawler.db_path)) as db:
+                    verified, exact = verified_universe(db, crawler.target_date)
+                summary = run_late_features(crawler.db_path, crawler.target_date, save=True,
+                                            verified_candidates=None if exact else verified)
                 print("[Late Session]", {key: val for key, val in summary.items() if key != "rows"})
             except Exception as error:
                 print(f"[Late Session Warning] 기존 분석 계속: {type(error).__name__}")
