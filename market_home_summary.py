@@ -585,6 +585,36 @@ def archived_display_rank(packet):
     return {'status':'archived', 'rows': sorted(rows, key=lambda r:(-r['trading_value'],r['ticker']))[:60]}
 
 
+def market_activity(path, day, slot):
+    """Same KIS index series only. Do not compare intraday totals to full days."""
+    if slot != "16:00":
+        return []
+    key = day.strftime("%Y%m%d")
+    result = []
+    try:
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+            for code, name in (("0001", "코스피"), ("1001", "코스닥")):
+                history = db.execute("""SELECT trade_date, trading_value_kis_raw, close
+                    FROM market_index_daily WHERE index_code=? AND trade_date<? AND source='KIS_FHKUP03500100'
+                    ORDER BY trade_date DESC LIMIT 60""", (code,key)).fetchall()
+                row = db.execute("""SELECT turnover_kis_raw FROM market_cash_flow WHERE trade_date=?
+                    AND market_code=? AND slot='16:00' AND phase='closing_preview' AND turnover_basis=?
+                    AND turnover_source='KIS_FHKUP03500100'""", (key,code,key)).fetchone()
+                if not row or not _number(row[0]) or row[0]<=0 or len(history)!=60:
+                    continue
+                if not all(_number(r[1]) and r[1]>0 for r in history):
+                    continue
+                close = db.execute("""SELECT close FROM intraday_index_bars WHERE trade_date=?
+                    AND index_code=? AND bar_time='15:30'""", (key,code)).fetchone()
+                change = None
+                if close and _number(close[0]) and close[0]>0 and _number(history[0][2]) and history[0][2]>0:
+                    change = round(100*(close[0]/history[0][2]-1),2)
+                result.append(dict(name=name, multiple=round(row[0]*60/sum(r[1] for r in history),2),change=change))
+    except sqlite3.Error:
+        return []
+    return result
+
+
 def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/ubuntu/scanner-docs-sync"),
                  market_db=Path("/home/ubuntu/my-stock-scanner/stock_data.db")):
     date = day.isoformat()
@@ -600,6 +630,7 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
     external = _read_json(sync_root / "market-external-context" / f"{date}-{slot.replace(':', '')}.json", 8_192)
     summary = project_summary(packet, journal, gpt, day, slot, feature, external)
     if slot == "16:00":
+        summary["market_activity"] = market_activity(market_db, day, slot)
         summary["close_display_rank"] = close_display_rank(market_db, day.strftime("%Y%m%d"))
         if summary['close_display_rank']['status'] == 'unavailable' and summary.get('available') and not packet.get('rank_complete'):
             summary['close_display_rank'] = archived_display_rank(packet)
