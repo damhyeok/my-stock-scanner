@@ -151,6 +151,8 @@ class OracleRuntimeTests(unittest.TestCase):
 
     def test_close_capture_skips_holiday_and_late_run(self):
         from market_betting_engine.close_capture import is_close_sample
+        delayed = SessionContext(NOW.date(), NOW, True, "TEST")
+        self.assertTrue(is_close_sample(delayed, NOW.replace(minute=18)))
         for start in (NOW.replace(year=2027, month=1, day=1, minute=18), NOW.replace(minute=20)):
             self.assertFalse(is_close_sample(SessionContext(start.date(), start, True, "TEST")))
 

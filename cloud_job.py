@@ -325,8 +325,8 @@ def run_index_bar_collection():
     )
 
 
-def run_market_betting():
-    return run_market_betting_analysis(PROJECT_DIR / "stock_data.db")
+def run_market_betting(*, job_started_at=None):
+    return run_market_betting_analysis(PROJECT_DIR / "stock_data.db", job_started_at=job_started_at)
 
 
 def send_close_document(day):
@@ -416,6 +416,7 @@ def run_api_verification():
 
 
 def main():
+    job_started_at = datetime.now(KST)
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "task",
@@ -587,7 +588,7 @@ def main():
                 )
                 print(f"[Intraday RS Backfill] saved={len(result)}")
             elif args.task == "market-betting":
-                run_market_betting()
+                run_market_betting(job_started_at=job_started_at)
             elif args.task == "storage-maintenance":
                 # Use the previous 16:00 candidate universe, never a new after-hours rank.
                 try:

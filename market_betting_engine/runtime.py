@@ -254,6 +254,7 @@ def run_market_betting_analysis(
     config_path: str | Path = DEFAULT_CONFIG,
     verification_registry_path: str | Path = DEFAULT_VERIFICATION_REGISTRY,
     evaluated_at: datetime | None = None,
+    job_started_at: datetime | None = None,
 ) -> PersistenceReceipt:
     """Collect allow-listed quotation data, evaluate it, and save one cycle.
 
@@ -431,9 +432,10 @@ def run_market_betting_analysis(
     )
     decision_at = datetime.now(KST)
     close_sample = None
-    if is_close_sample(context):
+    if is_close_sample(context, job_started_at):
         close_sample = build_close_sample(
-            context=context, decision_at=decision_at, config=config, engine_version=ENGINE_VERSION,
+            context=context, job_started_at=job_started_at, decision_at=decision_at,
+            config=config, engine_version=ENGINE_VERSION,
             registry_version=verification_registry.registry_version, seed=seed, universe=universe,
             collections=collections, bundle=bundle, result=result, overnight=overnight,
         )

@@ -12,9 +12,10 @@ from .features import extract_bar_series
 from .session import KST
 
 
-def is_close_sample(context):
-    start = context.evaluated_at_kst
-    return (start.date() == context.target_trade_date and not is_krx_closed(start.date())
+def is_close_sample(context, job_started_at=None):
+    start = (job_started_at or context.evaluated_at_kst).astimezone(KST)
+    return (start.date() == context.evaluated_at_kst.date() == context.target_trade_date
+            and not is_krx_closed(start.date())
             and time(15, 18) <= start.time() < time(15, 20))
 
 
@@ -38,7 +39,7 @@ def _stock_sample(symbol, collection, decision_at, bundle, result):
     }
 
 
-def build_close_sample(*, context, decision_at, config, engine_version, registry_version,
+def build_close_sample(*, context, job_started_at, decision_at, config, engine_version, registry_version,
                        seed, universe, collections, bundle, result, overnight):
     """Keep the entire source ranking and each selected stock, including failed probes."""
     selected = [str(row["ticker"]).zfill(6) for row in universe]
@@ -47,9 +48,12 @@ def build_close_sample(*, context, decision_at, config, engine_version, registry
     return {
         "schema_version": 1,
         "slot": "15:18",
+        "job_started_at_kst": job_started_at.astimezone(KST).isoformat() if job_started_at else None,
         "started_at_kst": context.evaluated_at_kst.isoformat(),
         "decision_at_kst": decision_at.isoformat(),
-        "before_auction": decision_at.date() == context.target_trade_date and decision_at.time() < time(15, 20),
+        "before_auction": (context.evaluated_at_kst <= decision_at
+                           and decision_at.date() == context.target_trade_date
+                           and decision_at.time() < time(15, 20)),
         "session_confirmed": context.is_exchange_session_date,
         "engine_version": engine_version,
         "registry_version": registry_version,
