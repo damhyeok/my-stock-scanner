@@ -40,8 +40,15 @@ jobs:
         run: |
           # The web repository owns these dashboard files. The Oracle checkout
           # can carry older variants or lack them entirely; do not sync/delete them.
+          for module in theme_brief.py news_themes.py; do
+            if [ ! -f "web-target/$module" ]; then
+              echo "::error::Missing web dashboard module: $module"
+              exit 1
+            fi
+          done
           rsync -a --delete --exclude='/.git' \
             --exclude='/app.py' --exclude='/market_home_ui.py' \
+            --exclude='/theme_brief.py' --exclude='/news_themes.py' \
             --exclude='/briefing_leaders.py' --exclude='/evening_round_display.py' \
             --exclude='/dashboard_session_display.py' --exclude='/investor_accumulation.py' \
             --exclude='/test_*.py' "$RUNNER_TEMP/web-export/" web-target/
