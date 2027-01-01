@@ -99,6 +99,9 @@ def compact_market_betting_evidence(value: Any) -> Any:
     if not isinstance(value, Mapping):
         return value
     compact: dict[str, Any] = {"web_display_compacted": True}
+    for key in ("decision_at_kst", "placeholder_config"):
+        if key in value:
+            compact[key] = value[key]
     if "bundle" in value:
         compact["bundle"] = _compact_bundle(value.get("bundle"))
 

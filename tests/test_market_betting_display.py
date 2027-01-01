@@ -131,6 +131,8 @@ class MarketBettingDisplayTests(unittest.TestCase):
             target_path = Path(directory, "web.db")
             payload = json.dumps(evidence(), ensure_ascii=False)
             with closing(sqlite3.connect(source_path)) as connection:
+                connection.execute("CREATE TABLE market_betting_close_samples (sample_json TEXT)")
+                connection.execute("INSERT INTO market_betting_close_samples VALUES ('private')")
                 connection.execute(
                     "CREATE TABLE market_betting_runs ("
                     "run_id TEXT PRIMARY KEY, target_trade_date TEXT, "
@@ -147,6 +149,9 @@ class MarketBettingDisplayTests(unittest.TestCase):
                     "SELECT derived_evidence_json FROM market_betting_runs"
                 ).fetchone()[0]
             with closing(sqlite3.connect(target_path)) as target:
+                self.assertIsNone(target.execute(
+                    "SELECT name FROM sqlite_master WHERE name='market_betting_close_samples'"
+                ).fetchone())
                 target_payload = target.execute(
                     "SELECT derived_evidence_json FROM market_betting_runs"
                 ).fetchone()[0]

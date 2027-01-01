@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 import uuid
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import date, datetime
@@ -56,7 +57,7 @@ def _json(value: Any) -> str:
 def init_decision_db(db_path: str | Path) -> Path:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(
             """
@@ -75,6 +76,14 @@ def init_decision_db(db_path: str | Path) -> Path:
                 quality_json TEXT NOT NULL,
                 derived_evidence_json TEXT,
                 created_at_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS market_betting_close_samples (
+                trade_date TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL UNIQUE,
+                decision_at_kst TEXT NOT NULL,
+                sample_json TEXT NOT NULL,
+                quotes_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS market_betting_judgments (
@@ -160,6 +169,7 @@ def save_decision_cycle(
     derived_evidence: Any = None,
     overnight: Optional[OvernightAssessment] = None,
     run_id: Optional[str] = None,
+    close_sample: Optional[Mapping[str, Any]] = None,
 ) -> PersistenceReceipt:
     """Persist one complete cycle in a single transaction."""
 
@@ -180,7 +190,7 @@ def save_decision_cycle(
             )
         )
 
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute(
             """
@@ -208,6 +218,15 @@ def save_decision_cycle(
                 datetime.utcnow().isoformat(timespec="seconds") + "Z",
             ),
         )
+        if close_sample is not None:
+            # Keep the first same-day snapshot even when a job is retried.
+            conn.execute(
+                """INSERT INTO market_betting_close_samples
+                   (trade_date, run_id, decision_at_kst, sample_json) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(trade_date) DO NOTHING""",
+                (context.target_trade_date.isoformat(), identifier,
+                 close_sample["decision_at_kst"], _json(close_sample)),
+            )
         conn.executemany(
             """
             INSERT INTO market_betting_judgments (
@@ -284,7 +303,7 @@ def prune_decision_history(
     if not path.exists():
         return PruneReceipt(0, 0)
     try:
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             conn.execute("PRAGMA foreign_keys=ON")
             run_dates = [
                 row[0]
@@ -341,7 +360,7 @@ def list_decision_runs(
     if not path.exists() or limit < 1:
         return []
     try:
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             if target_trade_date:
                 rows = conn.execute(
@@ -367,7 +386,7 @@ def load_decision_run(db_path: str | Path, run_id: str) -> Optional[dict[str, An
     if not path.exists():
         return None
     try:
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             run = conn.execute(
                 "SELECT * FROM market_betting_runs WHERE run_id=?", (run_id,)

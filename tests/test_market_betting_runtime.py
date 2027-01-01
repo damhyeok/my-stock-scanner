@@ -1,4 +1,6 @@
+import json
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from datetime import datetime
@@ -53,7 +55,7 @@ class OracleRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp.name) / "stock_data.db"
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE daily_stocks (
@@ -120,6 +122,48 @@ class OracleRuntimeTests(unittest.TestCase):
         self.assertEqual(
             judgments[("OVERNIGHT", "HOLD_EXISTING")]["decision"], "NOT_EVALUABLE"
         )
+
+    def test_close_sample_preserves_first_snapshot_and_quotes_after_decision(self):
+        start = NOW.replace(minute=18)
+        finished = start.replace(second=12)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("UPDATE daily_stocks SET collected_at_kst='2026-07-31 14:50:00'")
+        with patch("market_betting_engine.runtime.collect_probe_observations", side_effect=self.fake_collect), \
+             patch("market_betting_engine.runtime.datetime", wraps=datetime) as runtime_clock, \
+             patch("market_betting_engine.close_capture.datetime", wraps=datetime) as quote_clock, \
+             patch("market_betting_engine.close_capture.read_best_quote") as quote:
+            runtime_clock.now.return_value = finished
+            quote_clock.now.side_effect = [finished, finished.replace(second=14)]
+            quote.return_value = {"aspr_acpt_hour": "151813", "askp1": "110", "bidp1": "109", "askp_rsqn1": "50"}
+            first = run_market_betting_analysis(self.db_path, evaluated_at=start)
+            run_market_betting_analysis(self.db_path, evaluated_at=start)
+            quote.assert_called_once_with("005930")
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            rows = conn.execute("SELECT run_id,sample_json,quotes_json FROM market_betting_close_samples").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], first.run_id)
+        sample = json.loads(rows[0][1])
+        self.assertEqual(sample["decision_at_kst"], finished.isoformat())
+        self.assertEqual(sample["seed"][0]["rank"], 1)
+        self.assertTrue(sample["config"]["placeholder"])
+        self.assertEqual(sample["stocks"]["005930"]["last_bar_close"], 109)
+        self.assertEqual(json.loads(rows[0][2])["005930"]["spread"], 1)
+
+    def test_close_capture_skips_holiday_and_late_run(self):
+        from market_betting_engine.close_capture import is_close_sample
+        for start in (NOW.replace(year=2027, month=1, day=1, minute=18), NOW.replace(minute=20)):
+            self.assertFalse(is_close_sample(SessionContext(start.date(), start, True, "TEST")))
+
+    def test_stale_quote_is_not_usable(self):
+        from market_betting_engine.close_capture import _quote
+        start = NOW.replace(minute=18, second=12)
+        with patch("market_betting_engine.close_capture.datetime", wraps=datetime) as clock, \
+             patch("market_betting_engine.close_capture.read_best_quote") as quote:
+            clock.now.return_value = start.replace(second=15)
+            quote.return_value = {"aspr_acpt_hour": "151800", "askp1": "110", "bidp1": "109", "askp_rsqn1": "50"}
+            self.assertEqual(_quote("005930", start)["status"], "outside_window")
+            quote.side_effect = OSError("unavailable")
+            self.assertEqual(_quote("005930", start)["status"], "unavailable")
 
     def test_user_position_is_collected_and_assessed_separately(self):
         upsert_position(

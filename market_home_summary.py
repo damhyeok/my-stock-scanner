@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from briefing_leaders import group_leaders, read_regular_observations
+from market_calendar import is_krx_closed
 
 
 KST = timezone(timedelta(hours=9))
@@ -379,6 +380,8 @@ def _close_decision(market, market_decision, gate, verified):
 
 def project_summary(packet, journal, gpt, day, slot, market_feature=None, external=None):
     date = day.isoformat()
+    if is_krx_closed(day):
+        return {"date": date, "slot": slot, "available": False, "holiday": True}
     if packet.get("date") != date or packet.get("slot") != slot:
         return {"date": date, "slot": slot, "available": False}
     market = packet.get("market") or {}
@@ -453,6 +456,7 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
     return {
         "date": date, "slot": slot, "available": True, "captured": captured,
         "decision": decision, "market_decision": market_decision, "decision_cause": cause,
+        "decision_policy": "close-gate-v2",
         "index_context": index_context,
         "rank_status": ("검증 완료" if verified else "미확정") if close else "장중 예비",
         "reasons": reasons[:3], "cautions": (warnings + cautions)[:3],
@@ -619,6 +623,8 @@ def market_activity(path, day, slot):
 def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/ubuntu/scanner-docs-sync"),
                  market_db=Path("/home/ubuntu/my-stock-scanner/stock_data.db")):
     date = day.isoformat()
+    if is_krx_closed(day):
+        return {"date": date, "slot": slot, "available": False, "holiday": True}
     packet = _matching_row(sync_root / "close-analysis.sqlite3",
                           "SELECT payload FROM private_analysis_slots WHERE trade_date=? AND slot=?", (date, slot))
     journal = _matching_row(state_root / "scanner-automatic-journal/decisions.sqlite3",

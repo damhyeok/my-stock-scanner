@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
 from .collector import collect_probe_observations
+from .close_capture import build_close_sample, is_close_sample, save_quotes
 from .config import load_analysis_config
 from .contracts import AxisSignal, AxisStatus, StockState
 from .engines import SectorCoverage, assess_overnight_permissions
@@ -44,7 +46,7 @@ DEFAULT_VERIFICATION_REGISTRY = (
 
 def _latest_trade_date(db_path: str | Path, as_of: date) -> date:
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             values = conn.execute(
                 "SELECT DISTINCT date FROM daily_stocks WHERE category='VOLUME_TOP_60'"
             ).fetchall()
@@ -66,8 +68,10 @@ def _adaptive_universe(
     db_path: str | Path,
     trade_date: date,
     config,
+    *,
+    seed_out: list | None = None,
 ) -> AdaptiveUniverseSelection:
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.row_factory = sqlite3.Row
         session = conn.execute(
             """
@@ -85,6 +89,7 @@ def _adaptive_universe(
         seed_rows = conn.execute(
             """
             SELECT ticker, MAX(name) AS name, MAX(sector) AS sector,
+                   MAX(collected_at_kst) AS collected_at_kst,
                    MAX(trading_value) AS trading_value,
                    MAX(fluctuation_rate) AS fluctuation_rate
             FROM daily_stocks
@@ -105,6 +110,9 @@ def _adaptive_universe(
             """,
             (trade_date.strftime("%Y%m%d"),),
         ).fetchall()
+    if seed_out is not None:
+        seed_out.extend(dict(row, session=session["session"], rank=index)
+                        for index, row in enumerate(seed_rows, start=1))
     return build_adaptive_universe(
         [dict(row) for row in seed_rows],
         [dict(row) for row in discovery_rows],
@@ -118,7 +126,7 @@ def _previous_states(db_path: str | Path, symbols: Iterable[str]) -> dict[str, S
         return {}
     result: dict[str, StockState] = {}
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT s.symbol, s.current_state
@@ -146,7 +154,7 @@ def _previous_setups(db_path: str | Path, symbols: Iterable[str]) -> dict[str, M
         return {}
     result: dict[str, Mapping] = {}
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT r.derived_evidence_json
@@ -175,7 +183,7 @@ def _previous_setups(db_path: str | Path, symbols: Iterable[str]) -> dict[str, M
 def _previous_sector_decisions(db_path: str | Path) -> dict[str, str]:
     result: dict[str, str] = {}
     try:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT j.scope_id, j.decision
@@ -273,7 +281,8 @@ def run_market_betting_analysis(
         total_stock_limit=maximum,
         placeholder=config.universe.placeholder,
     )
-    selection = _adaptive_universe(db_path, target, runtime_universe_config)
+    seed = []
+    selection = _adaptive_universe(db_path, target, runtime_universe_config, seed_out=seed)
     universe = list(selection.stocks)
     candidate_symbols = [str(row["ticker"]).zfill(6) for row in universe]
     positions = list_positions(db_path)
@@ -420,7 +429,17 @@ def run_market_betting_analysis(
         existing_thesis_valid=aggregate_thesis_valid,
         quality=result.quality,
     )
+    decision_at = datetime.now(KST)
+    close_sample = None
+    if is_close_sample(context):
+        close_sample = build_close_sample(
+            context=context, decision_at=decision_at, config=config, engine_version=ENGINE_VERSION,
+            registry_version=verification_registry.registry_version, seed=seed, universe=universe,
+            collections=collections, bundle=bundle, result=result, overnight=overnight,
+        )
     derived = {
+        "decision_at_kst": decision_at.isoformat(),
+        "placeholder_config": config.placeholder,
         "bundle": asdict(bundle) if bundle is not None else None,
         "tracked_universe_count": len(universe),
         "tracked_universe_is_complete_market_breadth": False,
@@ -453,7 +472,13 @@ def run_market_betting_analysis(
         observations=observations,
         derived_evidence=derived,
         overnight=overnight,
+        close_sample=close_sample,
     )
+    if close_sample is not None:
+        try:
+            save_quotes(db_path, receipt.run_id, close_sample)
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            print(f"[Close Sample] quote capture incomplete: {type(exc).__name__}")
     prune_decision_history(
         db_path,
         keep_run_trade_dates=int(os.environ.get("MARKET_BETTING_KEEP_RUN_DATES", "30")),

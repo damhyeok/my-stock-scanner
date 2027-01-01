@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,7 +45,7 @@ class PositionAssessment:
 
 
 def init_position_table(db_path: str | Path) -> None:
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS market_betting_positions (
@@ -63,7 +64,7 @@ def init_position_table(db_path: str | Path) -> None:
 
 def list_positions(db_path: str | Path) -> list[Position]:
     init_position_table(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         rows = conn.execute(
             """
             SELECT ticker, name, average_price, quantity, thesis_status,
@@ -89,7 +90,7 @@ def upsert_position(db_path: str | Path, position: Position) -> None:
         raise ValueError("invalidation price must be positive")
     init_position_table(db_path)
     updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
             """
             INSERT INTO market_betting_positions (
@@ -121,7 +122,7 @@ def upsert_position(db_path: str | Path, position: Position) -> None:
 def remove_position(db_path: str | Path, ticker: str) -> bool:
     normalized = str(ticker).strip().zfill(6)
     init_position_table(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         cursor = conn.execute(
             "DELETE FROM market_betting_positions WHERE ticker=?", (normalized,)
         )

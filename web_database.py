@@ -75,6 +75,7 @@ DROP_TABLES = {
     "model_bottom_weight_runs",
     # The dashboard reads compact judgments/derived evidence, not raw minute observations.
     "market_betting_observations",
+    "market_betting_close_samples",
 }
 
 # These remain in Oracle's full analysis DB. They are removed only from the

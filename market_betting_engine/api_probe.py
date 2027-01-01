@@ -70,6 +70,7 @@ SENSITIVE_KEY_PARTS = (
 KIS_ALLOWED_PATHS = frozenset(
     {
         "/uapi/domestic-stock/v1/quotations/inquire-price",
+        "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn",
         "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice",
         "/uapi/domestic-stock/v1/quotations/inquire-time-indexchartprice",
         "/uapi/domestic-stock/v1/quotations/comp-program-trade-today",
@@ -489,6 +490,21 @@ def _kis_client() -> KisReadOnlyClient:
     if _KIS_CLIENT is None:
         _KIS_CLIENT = KisReadOnlyClient()
     return _KIS_CLIENT
+
+
+def read_best_quote(ticker: str) -> dict:
+    """Return only the KRX top-of-book fields needed for a shadow observation."""
+    if len(ticker) != 6 or not ticker.isascii() or not ticker.isdigit():
+        raise ValueError("Expected a six-digit KRX stock code")
+    payload, status = _kis_client().get(
+        "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn",
+        "FHKST01010200",
+        {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": ticker},
+    )
+    if status != 200 or payload.get("rt_cd") != "0":
+        raise ValueError("Quote unavailable")
+    book = payload["output1"]
+    return {key: book.get(key) for key in ("aspr_acpt_hour", "askp1", "bidp1", "askp_rsqn1")}
 
 
 def _kiwoom_client() -> KiwoomReadOnlyClient:

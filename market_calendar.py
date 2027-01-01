@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
 
-# 2026 remaining closures as of September 2026. Weekends are handled below.
+# Weekends are handled below. New Year's Day is a recurring closure.
 # KRX disclosure calendar: https://kind.krx.co.kr/external/dst/reference/11625/
 # 2026%20%EC%BD%94%EC%8A%A4%EB%8B%A5%EC%8B%9C%EC%9E%A5%20%EA%B3%B5%EC%8B%9C%EC%9D%BC%EC%A0%95%20%EC%BA%98%EB%A6%B0%EB%8D%94_vF.pdf
 KRX_CLOSED_DATES = frozenset({
@@ -29,4 +29,4 @@ def is_krx_closed(day=None):
         day = datetime.now(KST).date()
     if isinstance(day, datetime):
         day = day.astimezone(KST).date() if day.tzinfo else day.date()
-    return day.weekday() >= 5 or day in KRX_CLOSED_DATES
+    return day.weekday() >= 5 or (day.month, day.day) == (1, 1) or day in KRX_CLOSED_DATES

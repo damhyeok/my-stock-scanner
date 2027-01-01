@@ -20,6 +20,10 @@ class MarketCalendarTests(unittest.TestCase):
     def test_weekend(self):
         self.assertTrue(is_krx_closed(date(2026, 9, 26)))
 
+    def test_new_year(self):
+        self.assertTrue(is_krx_closed(date(2027, 1, 1)))
+        self.assertFalse(is_krx_closed(date(2027, 1, 4)))
+
 
 if __name__ == "__main__":
     unittest.main()
