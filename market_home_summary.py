@@ -362,6 +362,21 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq, external=No
     return top, details
 
 
+def _close_decision(market, market_decision, gate, verified):
+    """Return the conservative decision and its primary cause, without AI overrides."""
+    if not market or market.get("quality_blocking") not in (False, 0):
+        return "보류", "quality"
+    if market_decision == "판단 유보" or gate == "판단 유보":
+        return "보류", "undetermined"
+    if not verified:
+        return "보류", "rank"
+    if market_decision == "보류" or gate == "보류":
+        return "보류", "market"
+    if "선별 검토" in (market_decision, gate):
+        return "선별 검토", "selective"
+    return "검토 가능", "clear"
+
+
 def project_summary(packet, journal, gpt, day, slot, market_feature=None, external=None):
     date = day.isoformat()
     if packet.get("date") != date or packet.get("slot") != slot:
@@ -373,11 +388,11 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
     if not close or journal.get("day") != date or journal.get("captured") != captured:
         journal = {}
     market_decision = DECISIONS.get(market.get("market_decision"), "판단 유보")
-    gate = DECISIONS.get(journal.get("close_decision"), market_decision)
-    blocked = not market or bool(market.get("quality_blocking")) or gate in {"보류", "판단 유보"} or market_decision == "보류"
-    can_show_candidates = close and verified and not blocked
+    gate = DECISIONS.get(journal.get("close_decision"), "판단 유보") if "close_decision" in journal else market_decision
+    decision, cause = _close_decision(market, market_decision, gate, verified) if close else ("장중 관찰", "intraday")
+    can_show_candidates = decision in {"검토 가능", "선별 검토"}
     warnings = []
-    if not market or market.get("quality_blocking"):
+    if not market or market.get("quality_blocking") not in (False, 0):
         warnings.append("시장 판정 자료가 없거나 품질 차단이 걸려 있어요.")
     if close and not verified:
         warnings.append("정규장 거래대금 TOP60 검증이 미완료라 종목 판단은 보류해요.")
@@ -403,20 +418,25 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
         for stock in packet.get("stocks") or []:
             late = stock.get("late") or {}
             rs, clv = late.get("relative_strength_pp"), late.get("close_location_pct")
-            if (_number(rs) and rs > 0 and _number(clv) and clv >= 65 and
-                    "close_mismatch" not in (late.get("flags") or []) and _text(stock.get("name"), 32)):
+            if (_text(stock.get("name"), 32) and
+                    regular_stock_check(stock, rank_verified=True, market_allowed=True)["review"]):
                 picks.append({"name": _text(stock["name"], 32), "excess_return": round(rs, 2),
                               "close_location_pct": round(clv, 1)})
         picks.sort(key=lambda x: (-x["excess_return"], -x["close_location_pct"], x["name"]))
-    # An authored summary may be more cautious, never bypass data safety.
-    decision = "보류" if blocked or (close and not verified) else gate if close else "장중 관찰"
-    if gpt and close and not blocked and verified:
-        decision = gpt["decision"]
     nq = _verified_nq(external or {}, packet)
     basis_lines = quantified_basis(packet, journal, market_feature or {}, nq)
     logged = journal.get("criteria_record") or {}
     briefing, criteria = briefing_evidence(logged, rank_verified=verified, nq=nq, external=external,
-                                          quality_blocked=not market or bool(market.get("quality_blocking")))
+                                          quality_blocked=cause == "quality")
+    index_context = []
+    for row in logged.get("criteria", []):
+        if not isinstance(row, dict) or row.get("id") != 2:
+            continue
+        for code, name in (("0001", "코스피"), ("1001", "코스닥")):
+            values = (row.get("value") or {}).get(code) or {}
+            move, position = values.get("late_pct"), values.get("clv_pct")
+            if _number(move) and _number(position):
+                index_context.append(f"{name} {move:+.2f}% · 마감 위치 {position:.1f}%")
     outlook = journal.get("market_index_outlook") or {}
     forecasts = {code: direction for code in ("0001", "1001")
                  if (direction := (outlook.get(code) or {}).get("direction")) in {"유보", "상승 예상", "하락 예상"}}
@@ -432,11 +452,12 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
                 basis_lines = basis_lines[:keep] + [line]
     return {
         "date": date, "slot": slot, "available": True, "captured": captured,
-        "decision": decision, "market_decision": market_decision,
+        "decision": decision, "market_decision": market_decision, "decision_cause": cause,
+        "index_context": index_context,
         "rank_status": ("검증 완료" if verified else "미확정") if close else "장중 예비",
         "reasons": reasons[:3], "cautions": (warnings + cautions)[:3],
         "observations": picks[:3], "events": _event_items(packet, date, slot),
-        "source": "GPT 검토 요약" if gpt else "서버 자동 판정 요약",
+        "source": "서버 자동 판정 요약",
         "gpt": gpt, "nq": nq, "nq_status": _nq_status(external, nq),
         "basis": basis_lines,
         "briefing_evidence": briefing, "criteria_lines": criteria, "index_outlook": forecasts,
@@ -476,7 +497,7 @@ def regular_stock_check(stock, *, rank_verified, market_allowed):
         check("지지 유지·회복", True if held else False if support in {"broken", "lost", "failed"} else None,
               "지지 유지" if support == "held" else "지지 회복" if support == "reclaimed" else "장 후반 지지",
               "장 후반 지지 유지·회복 확인")
-    check("1,500억 원 이상", amount_pass if type(amount_pass) is bool and _number(amount) else None,
+    check("1,500억 원 이상", amount_pass and amount >= 1500 if type(amount_pass) is bool and _number(amount) else None,
           f"정규장 거래대금 {amount:,.2f}억 원" if _number(amount) else "정규장 거래대금",
           "검증된 회차 자료에서 거래대금 1,500억 원 이상 확인")
     return {"review": not blocked, "passed": passed, "blocked": blocked, "revisit": next_checks or
@@ -494,26 +515,6 @@ def unranked_observations(stocks):
         if check['review'] and stock['turnover']['정규장 거래대금(억원)'] >= 1500:
             result.append({'name': name, 'ticker': ticker, 'passed': check['passed']})
     return sorted(result, key=lambda x:x['ticker'])
-
-
-def briefing_takeaway(summary):
-    regular = summary.get('regular_leaders') or {}
-    forecasts = summary.get('index_outlook') or {}
-    view = []
-    if summary.get('decision') == '보류':
-        view.append("이 회차에서는 종가 진입을 보류해요.")
-    elif summary.get('decision') in {'검토 가능', '선별 검토'}:
-        view.append("시장 신호만 보고 사기보다, 정규장 종목별 체크리스트를 통과한 종목을 따로 보세요.")
-    else:
-        return ""
-    if forecasts.get('0001') == forecasts.get('1001') == '유보':
-        view.append("두 지수 모두 다음 시가 방향을 단정할 근거가 부족해요.")
-    if summary.get('rank_status') == '미확정':
-        view.append("종목은 상위 거래대금 순위가 확인되기 전까지 관찰만 해요.")
-    if summary.get('rank_status') == '미확정' and (sectors := regular.get('sectors')):
-        s = sectors[0]
-        view.append(f"{s['name']}은 확인한 {s['count']}개 중 {s['up']}개가 올라 관찰할 만하지만, 시장 전체 주도 섹터로 확정한 건 아니에요.")
-    return ' '.join(view)
 
 
 def close_display_rank(path, day):
@@ -642,6 +643,10 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
             current_rank = packet.get('rank_basis') == 'KIS_KRX_RANK'
             summary['rank_basis'] = 'KIS_KRX_RANK'
         verified = current_rank and packet.get("rank_complete") is True
+        if not verified:
+            summary.update(decision="보류", rank_status="미확정", observations=[])
+            if summary["decision_cause"] not in {"quality", "undetermined"}:
+                summary["decision_cause"] = "rank"
         allowed = summary["decision"] in {"검토 가능", "선별 검토"}
         late = {s["ticker"]: s.get("late") for s in packet.get("stocks", [])
                 if isinstance(s, dict) and s.get("ticker")}
@@ -667,13 +672,12 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
         summary["regular_leaders"] = {"count": len(rows), "verified": verified,
                                       "sectors": sectors, "archived_stocks": archived}
         summary['daily_chart_context'] = read_daily_chart_context(market_db, day, summary['captured'])
-        summary['takeaway'] = briefing_takeaway(summary)
         if verified and allowed:
             summary["eligible_evening"] = [r["ticker"] for r in rows if r.get("ticker") and
                                            isinstance(late.get(r["ticker"]), dict) and
                                            _night_eligible(late[r["ticker"]]) and
-                                           (not summary.get('rank_basis') or regular_stock_check(
-                                               stocks[r['ticker']],rank_verified=True,market_allowed=True)['review'])]
+                                           regular_stock_check(
+                                               stocks[r['ticker']],rank_verified=True,market_allowed=True)['review']]
             summary["evening_regular_evidence"] = {
                 ticker: {key: late[ticker][key] for key in ("relative_strength_pp", "close_location_pct", "support_status")}
                 for ticker in summary["eligible_evening"] if re.fullmatch(r"[A-Z0-9]{6}", ticker)
