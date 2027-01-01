@@ -432,6 +432,7 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
     briefing, criteria = briefing_evidence(logged, rank_verified=verified, nq=nq, external=external,
                                           quality_blocked=cause == "quality")
     index_context = []
+    index_checks = []
     for row in logged.get("criteria", []):
         if not isinstance(row, dict) or row.get("id") != 2:
             continue
@@ -440,6 +441,9 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
             move, position = values.get("late_pct"), values.get("clv_pct")
             if _number(move) and _number(position):
                 index_context.append(f"{name} {move:+.2f}% · 마감 위치 {position:.1f}%")
+                if logged.get("version") == "close-criteria-v1" and 0 <= position <= 100:
+                    index_checks.append({"name": name, "move": move, "position": position,
+                                         "up": move >= .10 and position >= 65})
     outlook = journal.get("market_index_outlook") or {}
     forecasts = {code: direction for code in ("0001", "1001")
                  if (direction := (outlook.get(code) or {}).get("direction")) in {"유보", "상승 예상", "하락 예상"}}
@@ -457,7 +461,7 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
         "date": date, "slot": slot, "available": True, "captured": captured,
         "decision": decision, "market_decision": market_decision, "decision_cause": cause,
         "decision_policy": "close-gate-v2",
-        "index_context": index_context,
+        "index_context": index_context, "index_checks": index_checks,
         "rank_status": ("검증 완료" if verified else "미확정") if close else "장중 예비",
         "reasons": reasons[:3], "cautions": (warnings + cautions)[:3],
         "observations": picks[:3], "events": _event_items(packet, date, slot),
@@ -474,9 +478,10 @@ def regular_stock_check(stock, *, rank_verified, market_allowed):
     rs, clv, support = late.get("relative_strength_pp"), late.get("close_location_pct"), late.get("support_status")
     amount = turnover.get("정규장 거래대금(억원)")
     amount_pass = turnover.get("정규장 1,500억원 충족")
-    passed, blocked, next_checks = [], [], []
+    passed, blocked, next_checks, checkpoints = [], [], [], {}
 
-    def check(condition, ok, actual, revisit):
+    def check(key, value, condition, ok, actual, revisit):
+        checkpoints[key] = {"value": value, "status": "미확인" if ok is None else "충족" if ok else "미충족"}
         if ok is True:
             passed.append(actual)
         else:
@@ -493,18 +498,21 @@ def regular_stock_check(stock, *, rank_verified, market_allowed):
         blocked.append("분봉 종가와 기준 종가 불일치")
         next_checks.append("종가 일치 확인")
     else:
-        check("지수 대비 > 0%p", rs > 0 if _number(rs) else None,
+        check("relative", rs if _number(rs) else None, "지수 대비 > 0%p", rs > 0 if _number(rs) else None,
               f"장 후반 지수 대비 {rs:+.2f}%p" if _number(rs) else "장 후반 상대강도", "지수보다 강해지는지 확인")
-        check("65% 이상", clv >= 65 if _number(clv) else None,
+        check("position", clv if _number(clv) else None, "65% 이상", clv >= 65 if _number(clv) else None,
               f"당일 범위 내 마감 {clv:.1f}%" if _number(clv) else "마감 위치", "당일 범위 상단 마감 확인")
         held = support in {"held", "reclaimed"}
-        check("지지 유지·회복", True if held else False if support in {"broken", "lost", "failed"} else None,
+        check("support", {"held": "유지", "reclaimed": "회복", "broken": "이탈", "lost": "이탈",
+                          "failed": "지지 실패"}.get(support),
+              "지지 유지·회복", True if held else False if support in {"broken", "lost", "failed"} else None,
               "지지 유지" if support == "held" else "지지 회복" if support == "reclaimed" else "장 후반 지지",
               "장 후반 지지 유지·회복 확인")
-    check("1,500억 원 이상", amount_pass and amount >= 1500 if type(amount_pass) is bool and _number(amount) else None,
+    check("turnover", amount if _number(amount) else None, "1,500억 원 이상",
+          amount_pass and amount >= 1500 if type(amount_pass) is bool and _number(amount) else None,
           f"정규장 거래대금 {amount:,.2f}억 원" if _number(amount) else "정규장 거래대금",
           "검증된 회차 자료에서 거래대금 1,500억 원 이상 확인")
-    return {"review": not blocked, "passed": passed, "blocked": blocked, "revisit": next_checks or
+    return {"review": not blocked, "passed": passed, "blocked": blocked, "checkpoints": checkpoints, "revisit": next_checks or
             ["실제 진입 전 지지 유지와 현재 호가·체결 확인"]}
 
 
