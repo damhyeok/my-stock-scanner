@@ -363,6 +363,40 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq, external=No
     return top, details
 
 
+def _market_signals(evidence):
+    """Structured status for the four market-engine axes without exposing raw audit text."""
+    specs = (
+        ("vwap", "가격·VWAP 구조", "분봉 평균가격(VWAP) 위 + 단기 상승",
+         {"PRICE_VWAP_STRUCTURE"}, {"PRICE_STRUCTURE_UNAVAILABLE"}),
+        ("clv", "분봉 종가 수급 추정", "분봉 종가 위치 매수 우위 · 실제 순매수 아님",
+         {"CLV_FLOW_PROXY_POSITIVE", "CLV_FLOW_PROXY_NEGATIVE", "CLV_FLOW_PROXY_NEUTRAL"},
+         {"CLV_FLOW_PROXY_UNAVAILABLE"}),
+        ("program", "프로그램 비차익 수급", "코스피 비차익 순매수 플러스 및 증가",
+         {"PROGRAM_NON_ARBITRAGE_ACTUAL_FLOW"}, {"PROGRAM_FLOW_SLOPE_UNAVAILABLE"}),
+        ("futures", "KOSPI200 선물 확인", "선물 VWAP 위 + 단기 상승",
+         {"FUTURES_PRICE_CONFIRMATION"}, {"FUTURES_PRICE_CONFIRMATION_UNAVAILABLE"}),
+    )
+    by_code = {}
+    for i in range(3):
+        for entry in evidence[i] if i < len(evidence) and isinstance(evidence[i], list) else []:
+            code = entry.get("code") if isinstance(entry, dict) else None
+            if code and code not in by_code:
+                by_code[code] = i
+    if not by_code:
+        return []
+    rows = []
+    for key, label, rule, active_codes, unavail_codes in specs:
+        status = "미확인"
+        for code in active_codes:
+            if code in by_code:
+                status = "충족" if by_code[code] == 0 else "미충족"
+                break
+        if status == "미확인" and any(code in by_code for code in unavail_codes):
+            status = "미확인"
+        rows.append({"key": key, "label": label, "rule": rule, "status": status})
+    return rows
+
+
 def _close_decision(market, market_decision, gate, verified):
     """Return the conservative decision and its primary cause, without AI overrides."""
     if not market or market.get("quality_blocking") not in (False, 0):
@@ -467,6 +501,7 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
         "decision": decision, "market_decision": market_decision, "decision_cause": cause,
         "decision_policy": "close-gate-v2",
         "index_context": index_context, "index_checks": index_checks,
+        "market_signals": _market_signals(evidence),
         "rank_status": ("검증 완료" if verified else "미확정") if close else "장중 예비",
         "reasons": reasons[:3], "cautions": (warnings + cautions)[:3],
         "observations": picks[:3], "events": _event_items(packet, date, slot),
