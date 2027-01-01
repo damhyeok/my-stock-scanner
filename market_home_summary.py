@@ -442,8 +442,13 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
             if _number(move) and _number(position):
                 index_context.append(f"{name} {move:+.2f}% · 마감 위치 {position:.1f}%")
                 if logged.get("version") == "close-criteria-v1" and 0 <= position <= 100:
-                    index_checks.append({"name": name, "move": move, "position": position,
-                                         "up": move >= .10 and position >= 65})
+                    move_ok = move >= .10
+                    position_ok = position >= 65
+                    index_checks.append({
+                        "name": name, "move": move, "position": position,
+                        "up": move_ok and position_ok,
+                        "move_ok": move_ok, "position_ok": position_ok,
+                    })
     outlook = journal.get("market_index_outlook") or {}
     forecasts = {code: direction for code in ("0001", "1001")
                  if (direction := (outlook.get(code) or {}).get("direction")) in {"유보", "상승 예상", "하락 예상"}}
