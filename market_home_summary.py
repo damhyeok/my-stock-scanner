@@ -165,6 +165,72 @@ def _nq_status(external, valid):
     return "저장된 자료가 이 회차의 NQ 계약·출처·조회시각 또는 60분 이내 시세 기준을 통과하지 못했어요. 방향 판단에서는 뺐어요."
 
 
+def read_daily_charts(db_path, day, captured):
+    """Read-only point-in-time daily OHLC (1..61 bars) and structure for KOSPI/KOSDAQ."""
+    cutoff = _kst_stamp(captured)
+    if not cutoff or cutoff.date() != day or not db_path.is_file():
+        return []
+    try:
+        from index_daily_structure import LOOKBACK, analyze
+    except ImportError:
+        return []
+    items = []
+    as_of = day.strftime("%Y%m%d")
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.row_factory = sqlite3.Row
+            for code, name in (("0001", "코스피"), ("1001", "코스닥")):
+                bars = db.execute(
+                    """SELECT trade_date,open,high,low,close FROM market_index_daily
+                       WHERE index_code=? AND trade_date<=? AND collected_at_kst IS NOT NULL
+                         AND replace(substr(collected_at_kst,1,19),'T',' ')<=?
+                       ORDER BY trade_date DESC LIMIT ?""",
+                    (code, as_of, cutoff.strftime("%Y-%m-%d %H:%M:%S"), LOOKBACK + 1),
+                ).fetchall()
+                later = not bars or bars[0]["trade_date"] != as_of or len(bars) < LOOKBACK + 1
+                if later:
+                    retro = db.execute(
+                        """SELECT trade_date,open,high,low,close FROM market_index_daily
+                           WHERE index_code=? AND trade_date<=? ORDER BY trade_date DESC LIMIT ?""",
+                        (code, as_of, LOOKBACK + 1),
+                    ).fetchall()
+                    if len(retro) > len(bars) or (retro and (not bars or retro[0]["trade_date"] > bars[0]["trade_date"])):
+                        bars = retro
+                if not bars:
+                    continue
+                ordered = [
+                    {k: (str(r[k]) if k == "trade_date" else float(r[k])) for k in ("trade_date", "open", "high", "low", "close")}
+                    for r in reversed(bars)
+                ]
+                chart_day = ordered[-1]["trade_date"]
+                label = (f"{name} ({chart_day[4:6]}/{chart_day[6:]} 일봉 기준 · 해당일 일봉 미확인)"
+                         if chart_day != as_of else f"{name} (사후 차트 참고)" if later else name)
+                if len(ordered) == LOOKBACK + 1:
+                    try:
+                        chart = analyze(ordered)
+                        summary_line = explain_chart(label, chart)
+                    except (ValueError, TypeError, KeyError):
+                        chart = {"structure": "insufficient_data", "position": "undetermined",
+                                 "close": ordered[-1]["close"], "support_zone": None, "resistance_zone": None}
+                        summary_line = f"{label}: 일봉 구조를 계산할 수 없어요."
+                else:
+                    chart = {"structure": "insufficient_data", "position": "undetermined",
+                             "close": ordered[-1]["close"], "support_zone": None, "resistance_zone": None}
+                    summary_line = (f"{label}: 지지·저항 자동 계산은 직전 {LOOKBACK}거래일 + 기준일이 필요해요 "
+                                    f"(현재 {len(ordered)}거래일 표시).")
+                items.append({
+                    "code": code, "name": name, "label": label, "as_of": chart_day,
+                    "bar_count": len(ordered), "bars": ordered,
+                    "structure": chart.get("structure"), "position": chart.get("position"),
+                    "close": chart.get("close"),
+                    "support_zone": chart.get("support_zone"), "resistance_zone": chart.get("resistance_zone"),
+                    "summary_line": summary_line,
+                })
+    except sqlite3.Error:
+        return []
+    return items
+
+
 def read_daily_chart_context(db_path, day, captured):
     """Read-only, point-in-time chart context; don't write to the journal or recompute its call."""
     cutoff = _kst_stamp(captured)
@@ -363,37 +429,161 @@ def briefing_evidence(record, *, rank_verified, quality_blocked, nq, external=No
     return top, details
 
 
-def _market_signals(evidence):
-    """Structured status for the four market-engine axes without exposing raw audit text."""
-    specs = (
-        ("vwap", "가격·VWAP 구조", "분봉 평균가격(VWAP) 위 + 단기 상승",
-         {"PRICE_VWAP_STRUCTURE"}, {"PRICE_STRUCTURE_UNAVAILABLE"}),
-        ("clv", "분봉 종가 수급 추정", "분봉 종가 위치 매수 우위 · 실제 순매수 아님",
-         {"CLV_FLOW_PROXY_POSITIVE", "CLV_FLOW_PROXY_NEGATIVE", "CLV_FLOW_PROXY_NEUTRAL"},
-         {"CLV_FLOW_PROXY_UNAVAILABLE"}),
-        ("program", "프로그램 비차익 수급", "코스피 비차익 순매수 플러스 및 증가",
-         {"PROGRAM_NON_ARBITRAGE_ACTUAL_FLOW"}, {"PROGRAM_FLOW_SLOPE_UNAVAILABLE"}),
-        ("futures", "KOSPI200 선물 확인", "선물 VWAP 위 + 단기 상승",
-         {"FUTURES_PRICE_CONFIRMATION"}, {"FUTURES_PRICE_CONFIRMATION_UNAVAILABLE"}),
-    )
-    by_code = {}
-    for i in range(3):
-        for entry in evidence[i] if i < len(evidence) and isinstance(evidence[i], list) else []:
-            code = entry.get("code") if isinstance(entry, dict) else None
-            if code and code not in by_code:
-                by_code[code] = i
-    if not by_code:
+_SIGNAL_AXES = (
+    ("vwap", "가격·VWAP 구조", "분봉 평균가격(VWAP) 위 + 단기 상승",
+     {"PRICE_VWAP_STRUCTURE"}, {"PRICE_STRUCTURE_UNAVAILABLE"}),
+    ("clv", "분봉 종가 수급 추정", "분봉 종가 위치 매수 우위 · 실제 순매수 아님",
+     {"CLV_FLOW_PROXY_POSITIVE", "CLV_FLOW_PROXY_NEGATIVE", "CLV_FLOW_PROXY_NEUTRAL"},
+     {"CLV_FLOW_PROXY_UNAVAILABLE"}),
+    ("program", "프로그램 비차익 수급", "코스피 비차익 순매수 플러스 및 증가",
+     {"PROGRAM_NON_ARBITRAGE_ACTUAL_FLOW"}, {"PROGRAM_FLOW_SLOPE_UNAVAILABLE", "PROGRAM_FLOW_UNAVAILABLE"}),
+    ("futures", "KOSPI200 선물 확인", "선물 VWAP 위 + 단기 상승",
+     {"FUTURES_PRICE_CONFIRMATION"}, {"FUTURES_PRICE_CONFIRMATION_UNAVAILABLE"}),
+)
+
+
+def _read_market_judgment(db_path, date, *, run_id=None, evaluated_at=None):
+    """Fetch exact, unique MARKET judgment row from market_betting_judgments."""
+    if not db_path.is_file() or (not run_id and not evaluated_at):
+        return None
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            if run_id:
+                rows = conn.execute(
+                    """SELECT r.run_id, r.target_trade_date, r.evaluated_at_kst,
+                              j.evidence_json, j.warnings_json, j.counter_evidence_json, j.blockers_json
+                       FROM market_betting_runs r
+                       JOIN market_betting_judgments j ON j.run_id = r.run_id
+                       WHERE r.run_id=? AND j.scope_type='MARKET' LIMIT 2""",
+                    (run_id,),
+                ).fetchall()
+                if len(rows) != 1:
+                    return None
+                row = rows[0]
+                if row[1] != date or (evaluated_at and row[2] != evaluated_at):
+                    return None
+            else:
+                rows = conn.execute(
+                    """SELECT r.run_id, r.target_trade_date, r.evaluated_at_kst,
+                              j.evidence_json, j.warnings_json, j.counter_evidence_json, j.blockers_json
+                       FROM market_betting_runs r
+                       JOIN market_betting_judgments j ON j.run_id = r.run_id
+                       WHERE r.target_trade_date=? AND r.evaluated_at_kst=? AND j.scope_type='MARKET' LIMIT 2""",
+                    (date, evaluated_at),
+                ).fetchall()
+                if len(rows) != 1:
+                    return None
+                row = rows[0]
+    except sqlite3.Error:
+        return None
+    try:
+        return {
+            "run_id": row[0], "evaluated_at_kst": row[2],
+            "buckets": [
+                ("충족", json.loads(row[3]) if row[3] else []),
+                ("주의", json.loads(row[4]) if row[4] else []),
+                ("미충족", json.loads(row[5]) if row[5] else []),
+                ("차단", json.loads(row[6]) if row[6] else []),
+            ],
+        }
+    except (TypeError, ValueError):
+        return None
+
+
+def _axis_detail_text(code, message, status):
+    if code == "CLV_FLOW_PROXY_NEUTRAL":
+        return "분봉 종가 위치 기준 매수·매도 우위가 뚜렷하지 않아요."
+    if code == "PROGRAM_FLOW_SLOPE_UNAVAILABLE" and isinstance(message, str) and "latest=" in message:
+        match = re.search(r"latest=([-+0-9.]+)", message)
+        if match:
+            return f"최신 순매수 값만 확인({float(match.group(1)):,.0f}) · 직전 15분 추세 미확인"
+    if code in REASONS:
+        if code == "PRICE_VWAP_STRUCTURE" and status == "충족":
+            return "장 후반 가격이 분봉 평균가격(VWAP) 위에 있고 최근 흐름이 개선됐어요."
+        if code == "FUTURES_PRICE_CONFIRMATION":
+            return ("KOSPI200 선물 흐름이 장 후반 가격 강세를 뒷받침했어요." if status == "충족"
+                    else "KOSPI200 선물 흐름이 가격 강세를 뒷받침하지 못했어요.")
+        return REASONS[code]
+    if code.endswith("_UNAVAILABLE"):
+        return "관측 자료 부족으로 판정하지 않았어요."
+    return "세부 근거 확인 필요"
+
+
+def _market_signals(evidence, judgment=None):
+    """Structured 5-state status for the four market-engine axes."""
+    if judgment and isinstance(judgment.get("buckets"), list):
+        buckets = judgment["buckets"]
+    else:
+        buckets = []
+        for idx, bucket_status in ((0, "충족"), (1, "주의"), (2, "미충족"), (3, "차단")):
+            if idx < len(evidence) and isinstance(evidence[idx], list):
+                buckets.append((bucket_status, evidence[idx]))
+    axis_by_code = {}
+    axis_by_name = {"price_action": "vwap", "actual_flow": "program", "futures": "futures"}
+    for key, _, _, active_codes, unavail_codes in _SIGNAL_AXES:
+        for code in active_codes | unavail_codes:
+            axis_by_code[code] = key
+
+    collected = {key: {"statuses": [], "codes": [], "details": [], "unknown": False}
+                 for key, _, _, _, _ in _SIGNAL_AXES}
+    any_entry = False
+    for bucket_status, entries in buckets:
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            code = entry.get("code")
+            if not isinstance(code, str) or not code:
+                continue
+            axis_key = axis_by_code.get(code)
+            if not axis_key:
+                raw_axis = entry.get("axis")
+                axis_key = axis_by_name.get(raw_axis)
+                if not axis_key:
+                    continue
+                collected[axis_key]["unknown"] = True
+            any_entry = True
+            if code.endswith("_UNAVAILABLE"):
+                st_val = "자료 없음"
+            elif code == "CLV_FLOW_PROXY_POSITIVE":
+                st_val = "충족"
+            elif code == "CLV_FLOW_PROXY_NEGATIVE":
+                st_val = "미충족"
+            elif code == "CLV_FLOW_PROXY_NEUTRAL":
+                st_val = "주의"
+            elif bucket_status == "차단":
+                st_val = "미충족"
+            else:
+                st_val = bucket_status
+            slot_data = collected[axis_key]
+            if st_val not in slot_data["statuses"]:
+                slot_data["statuses"].append(st_val)
+            if code not in slot_data["codes"]:
+                slot_data["codes"].append(code)
+            detail = _axis_detail_text(code, entry.get("message"), st_val)
+            if detail and detail not in slot_data["details"]:
+                slot_data["details"].append(detail)
+    if not any_entry:
         return []
     rows = []
-    for key, label, rule, active_codes, unavail_codes in specs:
-        status = "미확인"
-        for code in active_codes:
-            if code in by_code:
-                status = "충족" if by_code[code] == 0 else "미충족"
-                break
-        if status == "미확인" and any(code in by_code for code in unavail_codes):
-            status = "미확인"
-        rows.append({"key": key, "label": label, "rule": rule, "status": status})
+    for key, label, rule, _, _ in _SIGNAL_AXES:
+        data = collected[key]
+        statuses = data["statuses"]
+        if data["unknown"]:
+            status = "확인 필요"
+        elif not statuses:
+            status = "자료 없음"
+        elif len(statuses) == 1:
+            status = statuses[0]
+        elif set(statuses) <= {"미충족", "주의"}:
+            status = "미충족"
+        else:
+            status = "확인 필요"
+        rows.append({
+            "key": key, "label": label, "rule": rule, "status": status,
+            "codes": data["codes"], "details": data["details"],
+        })
     return rows
 
 
@@ -412,7 +602,7 @@ def _close_decision(market, market_decision, gate, verified):
     return "검토 가능", "clear"
 
 
-def project_summary(packet, journal, gpt, day, slot, market_feature=None, external=None):
+def project_summary(packet, journal, gpt, day, slot, market_feature=None, external=None, market_judgment=None):
     date = day.isoformat()
     if is_krx_closed(day):
         return {"date": date, "slot": slot, "available": False, "holiday": True}
@@ -500,8 +690,10 @@ def project_summary(packet, journal, gpt, day, slot, market_feature=None, extern
         "date": date, "slot": slot, "available": True, "captured": captured,
         "decision": decision, "market_decision": market_decision, "decision_cause": cause,
         "decision_policy": "close-gate-v2",
+        "market_run_id": (market_judgment or {}).get("run_id") or market.get("run_id"),
+        "market_evaluated_at_kst": (market_judgment or {}).get("evaluated_at_kst") or market.get("evaluated_at_kst"),
         "index_context": index_context, "index_checks": index_checks,
-        "market_signals": _market_signals(evidence),
+        "market_signals": _market_signals(evidence, market_judgment),
         "rank_status": ("검증 완료" if verified else "미확정") if close else "장중 예비",
         "reasons": reasons[:3], "cautions": (warnings + cautions)[:3],
         "observations": picks[:3], "events": _event_items(packet, date, slot),
@@ -543,11 +735,22 @@ def regular_stock_check(stock, *, rank_verified, market_allowed):
         check("position", clv if _number(clv) else None, "65% 이상", clv >= 65 if _number(clv) else None,
               f"당일 범위 내 마감 {clv:.1f}%" if _number(clv) else "마감 위치", "당일 범위 상단 마감 확인")
         held = support in {"held", "reclaimed"}
-        check("support", {"held": "유지", "reclaimed": "회복", "broken": "이탈", "lost": "이탈",
-                          "failed": "지지 실패"}.get(support),
-              "지지 유지·회복", True if held else False if support in {"broken", "lost", "failed"} else None,
-              "지지 유지" if support == "held" else "지지 회복" if support == "reclaimed" else "장 후반 지지",
-              "장 후반 지지 유지·회복 확인")
+        flags = set(late.get("flags") or [])
+        if support == "not_tested" and not ({"missing_1530_bar", "insufficient_support_bars"} & flags):
+            sp, st_low = late.get("support_price"), late.get("support_test_low")
+            detail_nums = (f" (지지 {sp:,.0f} / 후반 저가 {st_low:,.0f})"
+                           if _number(sp) and _number(st_low) else "")
+            label = ("관측 구간 내 이탈 미확인" if late.get("support_complete") is False
+                     else "지지선 위 유지 · 미테스트") + detail_nums
+            checkpoints["support"] = {"value": label, "status": "미테스트"}
+            blocked.append(f"{label} (미테스트 · 기준 지지 유지·회복)")
+            next_checks.append("지지선 테스트 후 유지·회복 여부 확인")
+        else:
+            check("support", {"held": "유지", "reclaimed": "회복", "broken": "이탈", "lost": "이탈",
+                              "failed": "지지 실패", "insufficient_data": "분봉 자료 부족"}.get(support),
+                  "지지 유지·회복", True if held else False if support in {"broken", "lost", "failed"} else None,
+                  "지지 유지" if support == "held" else "지지 회복" if support == "reclaimed" else "장 후반 지지",
+                  "장 후반 지지 유지·회복 확인")
     check("turnover", amount if _number(amount) else None, "1,500억 원 이상",
           amount_pass and amount >= 1500 if type(amount_pass) is bool and _number(amount) else None,
           f"정규장 거래대금 {amount:,.2f}억 원" if _number(amount) else "정규장 거래대금",
@@ -682,8 +885,13 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
         "SELECT derived_evidence_json FROM market_betting_runs WHERE target_trade_date=? AND evaluated_at_kst=? LIMIT 1",
         (date, (packet.get("market") or {}).get("evaluated_at_kst")))
     feature = (market_record.get("bundle") or {}).get("market_features") or {}
+    market_judgment = _read_market_judgment(
+        market_db, date,
+        run_id=(packet.get("market") or {}).get("run_id"),
+        evaluated_at=(packet.get("market") or {}).get("evaluated_at_kst"),
+    )
     external = _read_json(sync_root / "market-external-context" / f"{date}-{slot.replace(':', '')}.json", 8_192)
-    summary = project_summary(packet, journal, gpt, day, slot, feature, external)
+    summary = project_summary(packet, journal, gpt, day, slot, feature, external, market_judgment=market_judgment)
     if slot == "16:00":
         summary["market_activity"] = market_activity(market_db, day, slot)
         summary["close_display_rank"] = close_display_rank(market_db, day.strftime("%Y%m%d"))
@@ -726,6 +934,7 @@ def load_summary(day, slot, state_root=Path("/var/lib"), sync_root=Path("/home/u
         summary["regular_leaders"] = {"count": len(rows), "verified": verified,
                                       "sectors": sectors, "archived_stocks": archived}
         summary['daily_chart_context'] = read_daily_chart_context(market_db, day, summary['captured'])
+        summary['daily_charts'] = read_daily_charts(market_db, day, summary['captured'])
         if verified and allowed:
             summary["eligible_evening"] = [r["ticker"] for r in rows if r.get("ticker") and
                                            isinstance(late.get(r["ticker"]), dict) and

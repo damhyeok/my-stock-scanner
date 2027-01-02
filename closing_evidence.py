@@ -84,5 +84,16 @@ def collect(crawler):
         trade_date=day, session=SESSION, collection_universe=pd.DataFrame(rows))
     features = build_late_features(crawler.db_path, day, save=True,
                                    verified_candidates=None if complete else rows)
-    print(f"[Close Evidence] rank_complete={complete} bars={bars} metrics={features.get('counts')}", flush=True)
+    retry_tickers = {
+        row["ticker"] for row in features.get("rows") or []
+        if isinstance(row, dict) and ({"missing_1530_bar", "insufficient_support_bars"} & set(row.get("flags") or []))
+    }
+    if retry_tickers:
+        retry_rows = [row for row in rows if row["ticker"] in retry_tickers][:20]
+        if retry_rows:
+            IntradayRelativeStrengthScanner(crawler).run(
+                trade_date=day, session=SESSION, collection_universe=pd.DataFrame(retry_rows))
+            features = build_late_features(crawler.db_path, day, save=True,
+                                           verified_candidates=None if complete else rows)
+    print(f"[Close Evidence] rank_complete={complete} bars={bars} retried={len(retry_tickers)} metrics={features.get('counts')}", flush=True)
     return features

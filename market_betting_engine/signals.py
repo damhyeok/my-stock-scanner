@@ -151,26 +151,54 @@ def build_stock_axis_signals(
     )
 
 
+def _hhmmss_to_minutes(hhmmss: str) -> Optional[float]:
+    if len(hhmmss) != 6 or not hhmmss.isdigit():
+        return None
+    hh, mm, ss = int(hhmmss[:2]), int(hhmmss[2:4]), int(hhmmss[4:6])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return None
+    return hh * 60.0 + mm + ss / 60.0
+
+
 def build_program_actual_flow_signal(observations: Iterable[Observation]) -> AxisSignal:
     """Use provider-reported non-arbitrage net amount, never a price proxy."""
 
-    points = []
+    raw_points = []
     for observation in observations:
         if observation.metric.startswith("program.KOSPI.") and observation.metric.endswith(".non_arbitrage_net_amount"):
             parts = observation.metric.split(".")
-            if len(parts) >= 5 and parts[-3].isdigit() and parts[-2].isdigit():
-                points.append((parts[-3] + parts[-2], float(observation.value)))
-    points.sort(key=lambda point: point[0])
-    if len(points) < 2:
+            if len(parts) >= 5 and len(parts[-3]) == 8 and parts[-3].isdigit() and parts[-2].isdigit():
+                minutes = _hhmmss_to_minutes(parts[-2])
+                if minutes is not None:
+                    raw_points.append((
+                        parts[-3], parts[-2], minutes,
+                        observation.meta.source, observation.meta.unit, float(observation.value),
+                    ))
+    if not raw_points:
         return _signal(
             "actual_flow", AxisStatus.UNAVAILABLE, "PROGRAM_FLOW_SLOPE_UNAVAILABLE",
-            "at least two provider-reported program observations are required",
+            "at least three provider-reported program observations within 15 minutes are required",
         )
+    raw_points.sort(key=lambda item: (item[0], item[1]))
+    latest_date, _, latest_min, latest_source, latest_unit, latest_val = raw_points[-1]
+    # Keep only same trade_date, same source/unit, deduplicated by timestamp within the last 15 minutes.
+    dedup = {}
+    for trade_date, hhmmss, minutes, source, unit, value in raw_points:
+        if (trade_date == latest_date and source == latest_source and unit == latest_unit
+                and latest_min - 15.0 <= minutes <= latest_min):
+            dedup[hhmmss] = (minutes, value)
+    window = [dedup[key] for key in sorted(dedup)]
+    if len(window) < 3:
+        return _signal(
+            "actual_flow", AxisStatus.UNAVAILABLE, "PROGRAM_FLOW_SLOPE_UNAVAILABLE",
+            f"provider net amount latest={latest_val:.4f}; distinct timestamps in 15m={len(window)} (<3)",
+        )
+    start_min = window[0][0]
     slope = ordinary_least_squares_slope(
-        [(float(index), value) for index, (_, value) in enumerate(points)],
-        "provider_amount_unit_per_observation",
+        [(minutes - start_min, value) for minutes, value in window],
+        "provider_amount_unit_per_minute",
     )
-    latest = points[-1][1]
+    latest = window[-1][1]
     if float(slope.value) > 0 and latest >= 0:
         status = AxisStatus.PASS
     elif float(slope.value) < 0 and latest <= 0:

@@ -92,7 +92,10 @@ def compute(bars, index_bars, *, verified_close=None):
             status = "reclaimed" if close >= level else "broken"
         else:
             status = "held"
-        out.update(support_status=status, support_price=level, support_test_low=tested)
+        out.update(
+            support_status=status, support_price=level, support_test_low=tested,
+            support_complete=(SETUP | TEST) <= set(stock),
+        )
     else:
         flags.append("insufficient_support_bars")
     if "09:00" in stock and all(covered(stock, expected) for expected in (

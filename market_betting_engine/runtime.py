@@ -14,7 +14,15 @@ from typing import Iterable, Mapping, Sequence
 from .collector import collect_probe_observations
 from .close_capture import build_close_sample, is_close_sample, save_quotes
 from .config import load_analysis_config
-from .contracts import AxisSignal, AxisStatus, StockState
+from .contracts import (
+    AxisSignal,
+    AxisStatus,
+    CalculationMode,
+    Observation,
+    ObservationMeta,
+    StockState,
+    VerificationStatus,
+)
 from .engines import SectorCoverage, assess_overnight_permissions
 from .orchestrator import (
     SectorDecisionInput,
@@ -42,6 +50,44 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config" / "market_bettin
 DEFAULT_VERIFICATION_REGISTRY = (
     Path(__file__).resolve().parents[1] / "config" / "market_betting_field_verification.json"
 )
+
+
+def _recent_program_observations(db_path: str | Path, target: date, now: datetime) -> tuple[Observation, ...]:
+    """Load same-day prior KOSPI program observations within the last 15 minutes."""
+    path = Path(db_path)
+    if not path.is_file():
+        return ()
+    prefix = f"program.KOSPI.{target.strftime('%Y%m%d')}."
+    cutoff_start = (now - timedelta(minutes=15)).isoformat()
+    cutoff_end = now.isoformat()
+    try:
+        with closing(sqlite3.connect(path, timeout=2)) as conn:
+            rows = conn.execute(
+                """SELECT o.metric, o.value, o.unit, o.source, o.observed_at_kst
+                   FROM market_betting_observations o
+                   JOIN market_betting_runs r ON r.run_id = o.run_id
+                   WHERE r.target_trade_date = ?
+                     AND o.metric LIKE ?
+                     AND o.observed_at_kst >= ? AND o.observed_at_kst <= ?
+                   ORDER BY o.observed_at_kst ASC""",
+                (target.isoformat(), f"{prefix}%.non_arbitrage_net_amount", cutoff_start, cutoff_end),
+            ).fetchall()
+    except sqlite3.Error:
+        return ()
+    result = []
+    for metric, value, unit, source, observed_at in rows:
+        try:
+            obs_dt = datetime.fromisoformat(observed_at)
+            meta = ObservationMeta(
+                source=str(source), observed_at=obs_dt, source_trade_date=target,
+                unit=str(unit) if unit is not None else None,
+                semantics_status=VerificationStatus.VERIFIED,
+                calculation_mode=CalculationMode.ACTUAL,
+            )
+            result.append(Observation(metric=metric, value=float(value), meta=meta))
+        except (TypeError, ValueError):
+            continue
+    return tuple(result)
 
 
 def _latest_trade_date(db_path: str | Path, as_of: date) -> date:
@@ -303,9 +349,24 @@ def run_market_betting_analysis(
             },
         )
 
+    def collect_program_with_retry():
+        import time as _time
+        latest_item = None
+        for attempt in range(3):
+            latest_item = collect("kis_program_summary_kospi", instrument="KOSPI")
+            count = sum(
+                1 for obs in latest_item.adapted.observations
+                if obs.metric.startswith("program.KOSPI.") and obs.metric.endswith(".non_arbitrage_net_amount")
+            )
+            if count >= 3:
+                break
+            if attempt < 2:
+                _time.sleep(1.0)
+        return latest_item
+
     collections = [
         collect("kis_index_minute_kospi", instrument="KOSPI"),
-        collect("kis_program_summary_kospi", instrument="KOSPI"),
+        collect_program_with_retry(),
         collect("kis_futures_minute_active", instrument="ACTIVE"),
     ]
     collections.extend(
@@ -322,8 +383,13 @@ def run_market_betting_analysis(
         "KIS_INDEX_RESPONSE" if exchange_session_confirmed else "KIS_INDEX_RESPONSE_MISSING",
     )
     adapter_results = [item.adapted for item in collections]
-    observations = tuple(
+    fresh_observations = [
         observation for result in adapter_results for observation in result.observations
+    ]
+    prior_program = _recent_program_observations(db_path, target, now)
+    seen_metrics = {obs.metric for obs in fresh_observations}
+    observations = tuple(
+        fresh_observations + [obs for obs in prior_program if obs.metric not in seen_metrics]
     )
     members = _sector_members(universe)
     bundle = None
