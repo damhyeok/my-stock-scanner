@@ -53,30 +53,35 @@ DEFAULT_VERIFICATION_REGISTRY = (
 
 
 def _recent_program_observations(db_path: str | Path, target: date, now: datetime) -> tuple[Observation, ...]:
-    """Load same-day prior KOSPI program observations within the last 15 minutes."""
+    """Load same-day prior KOSPI program observations (15m window intraday, or closing window after 15:30)."""
     path = Path(db_path)
     if not path.is_file():
         return ()
     prefix = f"program.KOSPI.{target.strftime('%Y%m%d')}."
-    cutoff_start = (now - timedelta(minutes=15)).isoformat()
+    post_close = now.date() > target or (now.date() == target and (now.hour, now.minute) > (15, 30))
+    cutoff_start = (
+        datetime(target.year, target.month, target.day, 15, 0, tzinfo=KST).isoformat()
+        if post_close else (now - timedelta(minutes=15)).isoformat()
+    )
     cutoff_end = now.isoformat()
     try:
         with closing(sqlite3.connect(path, timeout=2)) as conn:
             rows = conn.execute(
-                """SELECT o.metric, o.value, o.unit, o.source, o.observed_at_kst
+                """SELECT o.metric, o.value_json, o.unit, o.source, o.observed_at
                    FROM market_betting_observations o
                    JOIN market_betting_runs r ON r.run_id = o.run_id
                    WHERE r.target_trade_date = ?
                      AND o.metric LIKE ?
-                     AND o.observed_at_kst >= ? AND o.observed_at_kst <= ?
-                   ORDER BY o.observed_at_kst ASC""",
+                     AND o.observed_at >= ? AND o.observed_at <= ?
+                   ORDER BY o.observed_at ASC, o.id ASC""",
                 (target.isoformat(), f"{prefix}%.non_arbitrage_net_amount", cutoff_start, cutoff_end),
             ).fetchall()
     except sqlite3.Error:
         return ()
     result = []
-    for metric, value, unit, source, observed_at in rows:
+    for metric, value_json, unit, source, observed_at in rows:
         try:
+            raw_val = json.loads(value_json)
             obs_dt = datetime.fromisoformat(observed_at)
             meta = ObservationMeta(
                 source=str(source), observed_at=obs_dt, source_trade_date=target,
@@ -84,8 +89,8 @@ def _recent_program_observations(db_path: str | Path, target: date, now: datetim
                 semantics_status=VerificationStatus.VERIFIED,
                 calculation_mode=CalculationMode.ACTUAL,
             )
-            result.append(Observation(metric=metric, value=float(value), meta=meta))
-        except (TypeError, ValueError):
+            result.append(Observation(metric=metric, value=float(raw_val), meta=meta))
+        except (TypeError, ValueError, json.JSONDecodeError):
             continue
     return tuple(result)
 
