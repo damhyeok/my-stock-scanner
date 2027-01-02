@@ -414,6 +414,51 @@ class ModelDataCollector:
         summary["stock"] = stock
         return summary
 
+    def collect_close_bet_missing_ohlcv(
+        self,
+        since_date="20260801",
+        universe_type="close_bet_top60_backfill",
+        lookback_days=210,
+    ):
+        """Backfill daily OHLCV for TOP60 and close-bet scan tickers missing from model_ohlcv_daily."""
+        with sqlite3.connect(self.db_path) as conn:
+            latest_ohlcv = conn.execute("SELECT MAX(date) FROM model_ohlcv_daily").fetchone()[0] or self.snapshot_date
+            covered = {
+                str(r[0]) for r in conn.execute(
+                    "SELECT ticker FROM model_ohlcv_daily GROUP BY ticker HAVING MAX(date) >= ?",
+                    (latest_ohlcv,),
+                ).fetchall()
+            }
+            candidates = {}
+            for sql in (
+                """SELECT ticker, MAX(name), MAX(COALESCE(market_cap, 0))
+                   FROM daily_stocks
+                   WHERE category = 'VOLUME_TOP_60' AND date >= ?
+                   GROUP BY ticker""",
+                """SELECT ticker, MAX(name), MAX(COALESCE(market_cap, 0))
+                   FROM close_bet_scans
+                   WHERE trade_date >= ?
+                   GROUP BY ticker""",
+            ):
+                try:
+                    for ticker, name, mcap in conn.execute(sql, (since_date,)).fetchall():
+                        t = str(ticker or "").strip()
+                        if len(t) == 6 and t not in covered and t not in candidates:
+                            candidates[t] = {
+                                "ticker": t,
+                                "name": str(name or t),
+                                "market_cap": int(mcap or 0),
+                            }
+                except sqlite3.Error:
+                    continue
+        universe = [
+            dict(row, rank=idx)
+            for idx, row in enumerate(sorted(candidates.values(), key=lambda x: x["ticker"]), start=1)
+        ]
+        if not universe:
+            return {"universe_count": 0, "ohlcv_rows": 0, "failures": []}
+        return self._collect_ohlcv_for_universe(universe, universe_type, lookback_days)
+
     def _load_ohlcv_coverage(self, universe_type):
         with sqlite3.connect(self.db_path) as conn:
             rows = conn.execute(
@@ -489,14 +534,21 @@ def main():
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--lookback-days", type=int, default=370)
     parser.add_argument("--refresh-universe", action="store_true")
-    parser.add_argument("--mode", choices=["top", "threshold", "single"], default="top")
+    parser.add_argument("--mode", choices=["top", "threshold", "single", "close-bet-backfill"], default="top")
+    parser.add_argument("--since-date", default="20260801")
     parser.add_argument("--min-market-cap", type=int, default=1_000_000_000_000)
     parser.add_argument("--query")
     parser.add_argument("--universe-type")
     args = parser.parse_args()
 
     collector = ModelDataCollector(db_path=args.db_path)
-    if args.mode == "threshold":
+    if args.mode == "close-bet-backfill":
+        summary = collector.collect_close_bet_missing_ohlcv(
+            since_date=args.since_date,
+            universe_type=args.universe_type or "close_bet_top60_backfill",
+            lookback_days=args.lookback_days,
+        )
+    elif args.mode == "threshold":
         summary = collector.collect_market_cap_threshold_ohlcv(
             min_market_cap=args.min_market_cap,
             universe_type=args.universe_type,
