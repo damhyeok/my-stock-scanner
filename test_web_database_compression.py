@@ -28,6 +28,31 @@ class WebDatabaseCompressionTest(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def test_index_chart_copy_is_bounded_and_excludes_future_days(self):
+        from datetime import date, timedelta
+        from market_home_summary import read_daily_charts
+
+        target = self.root / "chart.db"
+        first = date(2026, 9, 1)
+        with closing(sqlite3.connect(self.web_db)) as db, db:
+            db.execute("""CREATE TABLE market_index_daily (
+                index_code, trade_date, open, high, low, close, collected_at_kst, private_field)""")
+            db.executemany("INSERT INTO market_index_daily VALUES (?,?,?,?,?,?,?,?)", [
+                (code, day.strftime("%Y%m%d"), 100, 105, 99, 102, f"{day}T15:40:00+09:00", "private")
+                for code in ("0001", "1001", "other")
+                for day in (first + timedelta(days=i) for i in range(95))
+            ])
+        build_web_database(self.web_db, target)
+        with closing(sqlite3.connect(target)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM web_index_daily").fetchone()[0], 180)
+            self.assertNotIn("private_field", [r[1] for r in db.execute("PRAGMA table_info(web_index_daily)")])
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='market_index_daily'").fetchone())
+        for offset, count in ((14, 10), (65, 61)):
+            day = first + timedelta(days=offset)
+            charts = read_daily_charts(target, day, f"{day}T16:00:00+09:00")
+            self.assertEqual([c["bar_count"] for c in charts], [count, count])
+            self.assertTrue(all(c["as_of"] == day.strftime("%Y%m%d") for c in charts))
+
     def test_compress_and_decompress_round_trip(self):
         compressed = self.root / "web_data.db.gz"
         restored = self.root / "restored.db"

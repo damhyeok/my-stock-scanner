@@ -168,7 +168,7 @@ def _nq_status(external, valid):
 def read_daily_charts(db_path, day, captured):
     """Read-only point-in-time daily OHLC (1..61 bars) and structure for KOSPI/KOSDAQ."""
     cutoff = _kst_stamp(captured)
-    if not cutoff or cutoff.date() != day or not db_path.is_file():
+    if not db_path.is_file():
         return []
     try:
         from index_daily_structure import LOOKBACK, analyze
@@ -177,20 +177,25 @@ def read_daily_charts(db_path, day, captured):
     items = []
     as_of = day.strftime("%Y%m%d")
     try:
-        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             db.row_factory = sqlite3.Row
+            table = "market_index_daily" if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_index_daily'"
+            ).fetchone() else "web_index_daily"
             for code, name in (("0001", "코스피"), ("1001", "코스닥")):
-                bars = db.execute(
-                    """SELECT trade_date,open,high,low,close FROM market_index_daily
-                       WHERE index_code=? AND trade_date<=? AND collected_at_kst IS NOT NULL
-                         AND replace(substr(collected_at_kst,1,19),'T',' ')<=?
-                       ORDER BY trade_date DESC LIMIT ?""",
-                    (code, as_of, cutoff.strftime("%Y-%m-%d %H:%M:%S"), LOOKBACK + 1),
-                ).fetchall()
+                bars = []
+                if cutoff and cutoff.date() == day:
+                    bars = db.execute(
+                        f"""SELECT trade_date,open,high,low,close FROM {table}
+                           WHERE index_code=? AND trade_date<=? AND collected_at_kst IS NOT NULL
+                             AND replace(substr(collected_at_kst,1,19),'T',' ')<=?
+                           ORDER BY trade_date DESC LIMIT ?""",
+                        (code, as_of, cutoff.strftime("%Y-%m-%d %H:%M:%S"), LOOKBACK + 1),
+                    ).fetchall()
                 later = not bars or bars[0]["trade_date"] != as_of or len(bars) < LOOKBACK + 1
                 if later:
                     retro = db.execute(
-                        """SELECT trade_date,open,high,low,close FROM market_index_daily
+                        f"""SELECT trade_date,open,high,low,close FROM {table}
                            WHERE index_code=? AND trade_date<=? ORDER BY trade_date DESC LIMIT ?""",
                         (code, as_of, LOOKBACK + 1),
                     ).fetchall()

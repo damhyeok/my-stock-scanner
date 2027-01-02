@@ -197,6 +197,18 @@ def build_web_database(source="stock_data.db", target="web_data.db"):
                         f'SELECT DISTINCT "{column}" FROM "{table}" '
                         f'WHERE "{column}" IS NOT NULL'
                     )
+            # Preserve only the two chart series, including 60 days before the
+            # earliest of the 30 selectable dates. Keep private history separate.
+            if {"index_code", "trade_date", "open", "high", "low", "close", "collected_at_kst"} <= _table_columns(conn, "market_index_daily"):
+                conn.execute("DROP TABLE IF EXISTS web_index_daily")
+                conn.execute("""CREATE TABLE web_index_daily AS
+                    SELECT index_code, trade_date, open, high, low, close, collected_at_kst
+                    FROM market_index_daily
+                    WHERE index_code IN ('0001', '1001') AND trade_date IN (
+                        SELECT DISTINCT trade_date FROM market_index_daily
+                        WHERE index_code IN ('0001', '1001')
+                        ORDER BY trade_date DESC LIMIT 90
+                    )""")
             for table in DROP_TABLES:
                 conn.execute(f'DROP TABLE IF EXISTS "{table}"')
             for table, (date_column, keep_dates) in RETENTION.items():
